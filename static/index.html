@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Unified Event Extractor & Enricher</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="container header-row">
+      <div>
+        <h1>Unified Event Extractor &amp; Enricher</h1>
+        <p class="subtitle">Extract listing events into PostgreSQL and automatically enrich every event from its detail page.</p>
+      </div>
+      <div class="db-pill" id="db-status-pill">Checking PostgreSQL...</div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Input Panel -->
+    <section class="panel" id="panel-input">
+      <div class="panel-header">
+        <span class="step-badge">1. Input</span>
+        <h2>Listing URLs &amp; Extraction Description</h2>
+      </div>
+
+      <form id="pipeline-form" class="input-grid">
+        <div class="field-group">
+          <label class="field-label" for="urls-input">Listing Website URLs (one per line)</label>
+          <textarea
+            id="urls-input"
+            class="textarea-input"
+            rows="4"
+            placeholder="https://lu.ma/sf"
+            required
+          >https://lu.ma/sf</textarea>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="description-input">What data do you want to extract?</label>
+          <textarea
+            id="description-input"
+            class="textarea-input"
+            rows="4"
+            placeholder="e.g. Popular events in San Francisco"
+            required
+          >Popular events in San Francisco</textarea>
+        </div>
+
+        <div class="form-footer">
+          <label class="checkbox-label">
+            <input type="checkbox" id="topic-filter-checkbox" checked />
+            Apply topic keyword filter when a topic is named (e.g. "tech events")
+          </label>
+          <div class="btn-group">
+            <button type="button" class="btn btn-secondary" id="refresh-db-btn">Load Saved DB Events</button>
+            <button type="submit" class="btn btn-primary" id="start-btn">Start Extraction &amp; Enrichment</button>
+          </div>
+        </div>
+      </form>
+
+      <div class="status-banner error hidden" id="pipeline-error" role="alert"></div>
+    </section>
+
+    <!-- Live Progress & Metrics (Separate Extraction + Enrichment Progress) -->
+    <section class="panel hidden" id="panel-progress">
+      <div class="panel-header">
+        <span class="step-badge">2. Workflow Progress</span>
+        <h2>Automated Pipeline Execution</h2>
+      </div>
+
+      <div class="progress-grid">
+        <!-- Stage 1: Data-Extractor -->
+        <div class="stage-box">
+          <div class="stage-head">
+            <h3>Phase A — Data-Extractor &amp; PostgreSQL Insert</h3>
+            <span class="stage-pct" id="extract-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="extract-bar" style="width: 0%"></div>
+          </div>
+          <p class="stage-msg" id="extract-msg">Waiting to start...</p>
+          <div class="metrics-row">
+            <div class="metric-chip">
+              <span class="metric-label">Extracted</span>
+              <span class="metric-val" id="metric-extracted">0</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">DB Inserted</span>
+              <span class="metric-val" id="metric-inserted">0</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">Duplicates Skipped</span>
+              <span class="metric-val" id="metric-duplicates">0</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 2: Record-Exporter -->
+        <div class="stage-box">
+          <div class="stage-head">
+            <h3>Phase B — Record-Exporter Detail Enrichment</h3>
+            <span class="stage-pct" id="enrich-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill enrich" id="enrich-bar" style="width: 0%"></div>
+          </div>
+          <p class="stage-msg" id="enrich-msg">Waiting for database insertion...</p>
+          <div class="metrics-row">
+            <div class="metric-chip">
+              <span class="metric-label">Awaiting Enrichment</span>
+              <span class="metric-val" id="metric-awaiting">0</span>
+            </div>
+            <div class="metric-chip success">
+              <span class="metric-label">Enriched</span>
+              <span class="metric-val" id="metric-enriched">0</span>
+            </div>
+            <div class="metric-chip warn">
+              <span class="metric-label">Failed / Skipped</span>
+              <span class="metric-val" id="metric-failed-skipped">0</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="site-status-list" class="site-status-list hidden"></div>
+      <div id="enrichment-failures" class="failures-box hidden"></div>
+    </section>
+
+    <!-- Results & Export Panel -->
+    <section class="panel hidden" id="panel-results">
+      <div class="results-header">
+        <div>
+          <div class="panel-header compact">
+            <span class="step-badge">3. PostgreSQL Results</span>
+            <h2>Stored &amp; Enriched Events (<span id="results-count">0</span>)</h2>
+          </div>
+          <p class="field-help" id="results-subtitle">Showing live rows from the PostgreSQL <code>events</code> table.</p>
+        </div>
+
+        <div class="export-controls">
+          <select id="export-mode-select" class="select-input compact-select" aria-label="Export mode">
+            <option value="summary">Combined Report (All Rows)</option>
+            <option value="individual">Per-Event Files (ZIP)</option>
+          </select>
+          <button type="button" class="btn btn-export" data-format="xlsx">Excel (.xlsx)</button>
+          <button type="button" class="btn btn-export" data-format="csv">CSV</button>
+          <button type="button" class="btn btn-export" data-format="json">JSON</button>
+          <button type="button" class="btn btn-export" data-format="pdf">PDF</button>
+        </div>
+      </div>
+
+      <div class="status-banner info hidden" id="export-loading">Generating export...</div>
+      <div class="status-banner error hidden" id="export-error" role="alert"></div>
+
+      <div class="table-scroll" id="results-table-wrap"></div>
+    </section>
+  </main>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
