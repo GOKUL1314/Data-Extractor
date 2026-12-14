@@ -1,9 +1,7 @@
 (() => {
   const state = {
-    currentEventIds: [],
-    eventsById: new Map(),
-    enrichmentFailedMap: new Map(),
-    abortController: null,
+    insertedEventIds: new Set(),
+    running: false,
   };
 
   const els = {
@@ -13,7 +11,7 @@
     descriptionInput: document.getElementById("description-input"),
     topicFilterCheckbox: document.getElementById("topic-filter-checkbox"),
     startBtn: document.getElementById("start-btn"),
-    refreshDbBtn: document.getElementById("refresh-db-btn"),
+    fetchBtn: document.getElementById("fetch-btn"),
     pipelineError: document.getElementById("pipeline-error"),
     panelProgress: document.getElementById("panel-progress"),
     extractPct: document.getElementById("extract-pct"),
@@ -25,18 +23,23 @@
     enrichPct: document.getElementById("enrich-pct"),
     enrichBar: document.getElementById("enrich-bar"),
     enrichMsg: document.getElementById("enrich-msg"),
+    labelAwaiting: document.getElementById("label-awaiting"),
+    labelEnriched: document.getElementById("label-enriched"),
+    labelFailedSkipped: document.getElementById("label-failed-skipped"),
     metricAwaiting: document.getElementById("metric-awaiting"),
     metricEnriched: document.getElementById("metric-enriched"),
     metricFailedSkipped: document.getElementById("metric-failed-skipped"),
     siteStatusList: document.getElementById("site-status-list"),
     enrichmentFailures: document.getElementById("enrichment-failures"),
-    panelResults: document.getElementById("panel-results"),
-    resultsCount: document.getElementById("results-count"),
-    resultsSubtitle: document.getElementById("results-subtitle"),
-    resultsTableWrap: document.getElementById("results-table-wrap"),
-    exportModeSelect: document.getElementById("export-mode-select"),
-    exportLoading: document.getElementById("export-loading"),
-    exportError: document.getElementById("export-error"),
+    panelSourceSummary: document.getElementById("panel-source-summary"),
+    sourceSummaryRows: document.getElementById("source-summary-rows"),
+    sourceSummaryExtracted: document.getElementById("source-summary-extracted"),
+    sourceSummaryInserted: document.getElementById("source-summary-inserted"),
+    panelLiveExtraction: document.getElementById("panel-live-extraction"),
+    liveExtractionCount: document.getElementById("live-extraction-count"),
+    liveExtractionStatus: document.getElementById("live-extraction-status"),
+    liveExtractionTableWrap: document.getElementById("live-extraction-table-wrap"),
+    liveExtractionRows: document.getElementById("live-extraction-rows"),
   };
 
   function escapeHtml(value) {
@@ -62,27 +65,6 @@
     return escapeHtml(text);
   }
 
-  function formatEventInfoCell(ev) {
-    const info = (ev.event_information || "").trim();
-    if (info) {
-      const firstLine = info.split("\n")[0].slice(0, 70);
-      return `
-        <details class="info-toggle">
-          <summary>${escapeHtml(firstLine)}${info.length > 70 ? "..." : ""}</summary>
-          <div class="info-pre">${escapeHtml(info)}</div>
-        </details>
-      `;
-    }
-    const failMsg = state.enrichmentFailedMap.get(ev.id);
-    if (failMsg) {
-      return `<span class="status-pill failed" title="${escapeHtml(failMsg)}">${escapeHtml(failMsg)}</span>`;
-    }
-    if (!ev.registration_link) {
-      return '<span class="status-pill pending">Skipped (no link)</span>';
-    }
-    return '<span class="status-pill pending">Pending enrichment</span>';
-  }
-
   function showBanner(el, msg) {
     el.textContent = msg;
     el.classList.remove("hidden");
@@ -93,61 +75,51 @@
     el.classList.add("hidden");
   }
 
-  function renderEventsTable(events) {
-    state.eventsById.clear();
-    for (const ev of events) {
-      state.eventsById.set(ev.id, ev);
-    }
-    els.resultsCount.textContent = String(events.length);
-    els.panelResults.classList.remove("hidden");
+  function renderSourceSummary(sources) {
+    let extractedTotal = 0;
+    let insertedTotal = 0;
+    els.sourceSummaryRows.innerHTML = sources.map((source) => {
+      const extracted = Number(source.extracted_count) || 0;
+      const inserted = Number(source.inserted_count) || 0;
+      extractedTotal += extracted;
+      insertedTotal += inserted;
+      return `<tr><td>${formatCell(source.url ?? source.label)}</td><td>${extracted}</td><td>${inserted}</td></tr>`;
+    }).join("");
+    els.sourceSummaryExtracted.textContent = String(extractedTotal);
+    els.sourceSummaryInserted.textContent = String(insertedTotal);
+  }
 
-    if (!events.length) {
-      els.resultsTableWrap.innerHTML = '<p style="padding:14px;margin:0;color:#475569;">No events stored in database yet.</p>';
-      return;
-    }
-
-    const rowsHtml = events
-      .map((ev) => {
-        return `
-          <tr id="event-row-${ev.id}">
-            <td>${escapeHtml(ev.id)}</td>
-            <td>${formatCell(ev.event_date)}</td>
-            <td>${formatCell(ev.event_time)}</td>
-            <td><strong>${formatCell(ev.event_name)}</strong></td>
-            <td>${formatCell(ev.host_name)}</td>
-            <td>${formatCell(ev.host_link)}</td>
-            <td>${formatCell(ev.registration_status)}</td>
-            <td>${formatCell(ev.location)}</td>
-            <td>${formatCell(ev.region)}</td>
-            <td>${formatCell(ev.registration_link)}</td>
-            <td>${formatCell(ev.source_website)}</td>
-            <td class="col-info" id="event-info-${ev.id}">${formatEventInfoCell(ev)}</td>
-          </tr>
-        `;
-      })
-      .join("");
-
-    els.resultsTableWrap.innerHTML = `
-      <table>
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Date</th>
-            <th>Time</th>
-            <th>Name</th>
-            <th>Host</th>
-            <th>Host Link</th>
-            <th>Status</th>
-            <th>Location</th>
-            <th>Region</th>
-            <th>Registration Link</th>
-            <th>Source Website</th>
-            <th>Event Information</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
+  function insertedEventCells(ev) {
+    return `
+          <td><strong>${formatCell(ev.event_name)}</strong></td>
+          <td>${formatCell(ev.event_date)}</td>
+          <td>${formatCell(ev.event_time)}</td>
+          <td>${formatCell(ev.location)}</td>
+          <td>${formatCell(ev.registration_link)}</td>
+          <td>${formatCell(ev.source_website)}</td>
     `;
+  }
+
+  function appendInsertedEvents(events) {
+    const rows = [];
+    for (const ev of events) {
+      if (state.insertedEventIds.has(ev.id)) continue;
+      state.insertedEventIds.add(ev.id);
+      rows.push(`<tr data-event-id="${escapeHtml(ev.id)}">${insertedEventCells(ev)}</tr>`);
+    }
+    if (!rows.length) return;
+    els.liveExtractionRows.insertAdjacentHTML("beforeend", rows.join(""));
+    els.liveExtractionCount.textContent = String(state.insertedEventIds.size);
+    els.liveExtractionStatus.textContent = "Events newly inserted into PostgreSQL during this run.";
+    els.liveExtractionTableWrap.classList.remove("hidden");
+  }
+
+  function refreshInsertedEvents(events) {
+    const byId = new Map(events.map((event) => [String(event.id), event]));
+    for (const row of els.liveExtractionRows.rows) {
+      const event = byId.get(row.dataset.eventId);
+      if (event) row.innerHTML = insertedEventCells(event);
+    }
   }
 
   async function refreshHealth() {
@@ -163,23 +135,16 @@
     }
   }
 
-  async function loadStoredEvents() {
-    hideBanner(els.pipelineError);
-    try {
-      const resp = await fetch("/api/events?limit=500");
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.detail || "Failed to load events.");
-      state.currentEventIds = data.events.map((e) => e.id);
-      els.resultsSubtitle.textContent = `Showing ${data.events.length} of ${data.total} stored events in PostgreSQL.`;
-      renderEventsTable(data.events);
-    } catch (err) {
-      showBanner(els.pipelineError, err.message || "Could not load stored events.");
-    }
-  }
-
   function resetProgressUI() {
-    state.enrichmentFailedMap.clear();
+    state.insertedEventIds.clear();
+    els.liveExtractionRows.innerHTML = "";
+    els.liveExtractionCount.textContent = "0";
+    els.liveExtractionStatus.textContent = "Events will appear here as they are saved to PostgreSQL.";
+    els.liveExtractionTableWrap.classList.add("hidden");
+    els.panelLiveExtraction.classList.remove("hidden");
     els.panelProgress.classList.remove("hidden");
+    renderSourceSummary([]);
+    els.panelSourceSummary.classList.remove("hidden");
     els.extractPct.textContent = "0%";
     els.extractBar.style.width = "0%";
     els.extractMsg.textContent = "Starting Data-Extractor...";
@@ -187,23 +152,33 @@
     els.metricInserted.textContent = "0";
     els.metricDuplicates.textContent = "0";
 
+    resetEnrichmentUI("Waiting for database insertion...");
+    els.siteStatusList.innerHTML = "";
+    els.siteStatusList.classList.add("hidden");
+  }
+
+  function resetEnrichmentUI(message, manual = false) {
     els.enrichPct.textContent = "0%";
     els.enrichBar.style.width = "0%";
-    els.enrichMsg.textContent = "Waiting for database insertion...";
+    els.enrichMsg.textContent = message;
+    els.labelAwaiting.textContent = manual ? "Candidates" : "Awaiting Enrichment";
+    els.labelEnriched.textContent = manual ? "Updated" : "Enriched";
+    els.labelFailedSkipped.textContent = manual ? "Failed" : "Failed / Skipped";
     els.metricAwaiting.textContent = "0";
     els.metricEnriched.textContent = "0";
     els.metricFailedSkipped.textContent = "0";
-
-    els.siteStatusList.innerHTML = "";
-    els.siteStatusList.classList.add("hidden");
     els.enrichmentFailures.innerHTML = "";
     els.enrichmentFailures.classList.add("hidden");
   }
 
-  async function handleRunPipeline(e) {
+  function showEnrichmentCounts(counts, manual) {
+    els.metricEnriched.textContent = String((manual ? counts.updated_count : counts.enriched_count) || 0);
+    const failed = counts.failed_count || 0;
+    els.metricFailedSkipped.textContent = String(manual ? failed : failed + (counts.skipped_count || 0));
+  }
+
+  function handleRunPipeline(e) {
     e.preventDefault();
-    hideBanner(els.pipelineError);
-    hideBanner(els.exportError);
 
     const urls = els.urlsInput.value.trim();
     const description = els.descriptionInput.value.trim();
@@ -212,28 +187,38 @@
       return;
     }
 
-    if (state.abortController) {
-      state.abortController.abort();
-    }
-    const controller = new AbortController();
-    state.abortController = controller;
+    runPipeline({ urls, description, apply_topic_filter: els.topicFilterCheckbox.checked });
+  }
 
-    resetProgressUI();
+  async function runPipeline(extraction = null) {
+    if (state.running) return;
+    hideBanner(els.pipelineError);
+    state.running = true;
     els.startBtn.disabled = true;
+    els.fetchBtn.disabled = true;
 
-    let skippedNoLink = 0;
+    if (extraction) {
+      resetProgressUI();
+    } else {
+      els.panelProgress.classList.remove("hidden");
+      if (els.panelLiveExtraction.classList.contains("hidden")) {
+        els.extractMsg.textContent = "Fetch uses events already saved in PostgreSQL.";
+      }
+      resetEnrichmentUI("Checking PostgreSQL for events to enrich...", true);
+    }
+
+    let preEnrichmentNote = "";
+    let extractionFinished = false;
+    let workflowFinished = false;
 
     try {
-      const resp = await fetch("/api/pipeline/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          urls,
-          description,
-          apply_topic_filter: els.topicFilterCheckbox.checked,
-        }),
-        signal: controller.signal,
-      });
+      const options = { method: "POST" };
+      if (extraction) {
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(extraction);
+      }
+      const endpoint = extraction ? "/api/pipeline/run" : "/api/pipeline/enrich-pending";
+      const resp = await fetch(endpoint, options);
 
       if (!resp.ok) {
         const errPayload = await resp.json().catch(() => ({}));
@@ -261,7 +246,13 @@
             els.extractPct.textContent = `${pct}%`;
             els.extractBar.style.width = `${pct}%`;
             els.extractMsg.textContent = ev.message || "";
+            if (Array.isArray(ev.detail?.source_summary)) renderSourceSummary(ev.detail.source_summary);
+            if (Array.isArray(ev.detail?.inserted_events)) appendInsertedEvents(ev.detail.inserted_events);
           } else if (ev.type === "extraction_complete") {
+            extractionFinished = true;
+            if (!state.insertedEventIds.size) {
+              els.liveExtractionStatus.textContent = "No new events were inserted during this run.";
+            }
             els.extractPct.textContent = "100%";
             els.extractBar.style.width = "100%";
             const calFound = ev.calendars_found_count || 0;
@@ -284,14 +275,17 @@
             els.metricExtracted.textContent = String(ev.extracted_count || 0);
             els.metricInserted.textContent = String(ev.inserted_count || 0);
             els.metricDuplicates.textContent = String(ev.db_duplicate_count || 0);
+            if (Array.isArray(ev.source_summary)) renderSourceSummary(ev.source_summary);
 
-            skippedNoLink = (ev.skipped_no_link_count || 0) + (ev.skipped_no_date_count || 0);
+            const exclusions = [];
+            if (ev.skipped_no_link_count) exclusions.push(`${ev.skipped_no_link_count} without a usable registration link`);
+            if (ev.skipped_no_date_count) exclusions.push(`${ev.skipped_no_date_count} without an event date`);
+            preEnrichmentNote = exclusions.length ? ` Skipped before enrichment: ${exclusions.join(", ")}.` : "";
             const awaiting = ev.awaiting_enrichment_count || 0;
             els.metricAwaiting.textContent = String(awaiting);
-            els.metricFailedSkipped.textContent = String(skippedNoLink);
-            els.enrichMsg.textContent = awaiting
-              ? `Enriching ${awaiting} event(s) from registration links...`
-              : "No pending links to enrich.";
+            els.enrichMsg.textContent = (awaiting
+              ? `Checking registration links and details for ${awaiting} event(s)...`
+              : "No pending events to enrich.") + preEnrichmentNote;
 
             if (ev.site_results && ev.site_results.length) {
               els.siteStatusList.classList.remove("hidden");
@@ -305,47 +299,39 @@
                 })
                 .join("");
             }
-
-            if (ev.events) {
-              state.currentEventIds = ev.events.map((row) => row.id);
-              els.resultsSubtitle.textContent = "Events saved to PostgreSQL (enrichment running live)...";
-              renderEventsTable(ev.events);
-            }
           } else if (ev.type === "enrichment_progress") {
+            if (!extraction && !ev.retry) els.metricAwaiting.textContent = String(ev.total || 0);
             const pct = ev.total ? Math.round((ev.completed / ev.total) * 100) : 100;
             els.enrichPct.textContent = `${pct}%`;
             els.enrichBar.style.width = `${pct}%`;
-            const label = ev.name || ev.url || "";
-            els.enrichMsg.textContent = ev.retry
-              ? `Retrying failed or skipped events (${ev.completed} of ${ev.total})${label ? ` · ${label}` : ""}`
-              : `Enriched ${ev.completed} of ${ev.total}: ${label}`;
-            els.metricEnriched.textContent = String(ev.enriched_count || 0);
-            els.metricFailedSkipped.textContent = String((ev.failed_count || 0) + (ev.skipped_count || 0) + skippedNoLink);
-
-            const rowObj = state.eventsById.get(ev.event_id);
-            if (rowObj) {
-              if (ev.status === "enriched" || ev.status === "skipped") {
-                state.enrichmentFailedMap.delete(ev.event_id);
-                if (ev.status === "enriched" && ev.event_information) {
-                  rowObj.event_information = ev.event_information;
-                }
-              } else if (ev.status === "failed" && ev.error) {
-                state.enrichmentFailedMap.set(ev.event_id, ev.error);
-              }
-              const cell = document.getElementById(`event-info-${ev.event_id}`);
-              if (cell) {
-                cell.innerHTML = formatEventInfoCell(rowObj);
-              }
-            }
+            const label = ev.name || ev.url;
+            const step = ev.retry ? "Retrying" : "Checked";
+            els.enrichMsg.textContent = `${step} ${ev.completed} of ${ev.total} events${label ? ` · ${label}` : ""}`;
+            showEnrichmentCounts(ev, !extraction);
           } else if (ev.type === "done") {
+            workflowFinished = true;
             const summary = ev.enrichment_summary || {};
             els.enrichPct.textContent = "100%";
             els.enrichBar.style.width = "100%";
-            els.enrichMsg.textContent = "All extraction and enrichment steps finished.";
-            els.metricEnriched.textContent = String(summary.enriched_count || 0);
-            els.metricFailedSkipped.textContent = String(
-              (summary.failed_count || 0) + (summary.skipped_count || 0) + skippedNoLink
-            );
+            if (extraction) {
+              const withoutLink = summary.skipped_no_link_count || 0;
+              const linkNote = withoutLink ? ` ${withoutLink} without a verified registration link.` : "";
+              els.enrichMsg.textContent = "All extraction and enrichment steps finished." + preEnrichmentNote + linkNote;
+            } else {
+              els.metricAwaiting.textContent = String(summary.total || 0);
+              const updated = summary.updated_count || 0;
+              const unchanged = Math.max(0, (summary.enriched_count || 0) - updated);
+              const withoutLink = summary.skipped_no_link_count || 0;
+              const otherSkipped = (summary.skipped_count || 0) - withoutLink;
+              const outcomes = [`${updated} updated`];
+              if (unchanged) outcomes.push(`${unchanged} checked with no new details`);
+              if (withoutLink) outcomes.push(`${withoutLink} without a verified registration link`);
+              if (otherSkipped) outcomes.push(`${otherSkipped} skipped`);
+              if (summary.failed_count) outcomes.push(`${summary.failed_count} failed`);
+              els.enrichMsg.textContent = summary.total ? `Fetch complete. ${outcomes.join(", ")}.` : "No pending events to enrich.";
+            }
+            showEnrichmentCounts(summary, !extraction);
+            if (Array.isArray(ev.events)) refreshInsertedEvents(ev.events);
 
             if (summary.failures && summary.failures.length) {
               els.enrichmentFailures.classList.remove("hidden");
@@ -370,79 +356,31 @@
               els.siteStatusList.innerHTML = `${els.siteStatusList.innerHTML}${calBadges}`;
             }
 
-            if (ev.events) {
-              state.currentEventIds = ev.events.map((row) => row.id);
-              els.resultsSubtitle.textContent = `Final PostgreSQL results (${ev.events.length} events).`;
-              renderEventsTable(ev.events);
-            }
             refreshHealth();
           } else if (ev.type === "error") {
             throw new Error(ev.message || "Pipeline error.");
           }
         }
       }
+      if (!workflowFinished) {
+        throw new Error("The progress stream ended before the run finished.");
+      }
     } catch (err) {
-      if (err.name === "AbortError") return;
+      if (!extraction || extractionFinished) {
+        els.enrichMsg.textContent = "Detail enrichment stopped.";
+      } else if (!state.insertedEventIds.size) {
+        els.liveExtractionStatus.textContent = "Extraction stopped before any new events were saved.";
+      }
       showBanner(els.pipelineError, err.message || "Pipeline failed.");
     } finally {
+      state.running = false;
       els.startBtn.disabled = false;
-    }
-  }
-
-  function extractDownloadFilename(headerValue, fallback) {
-    if (!headerValue) return fallback;
-    const match = /filename="([^"]+)"/i.exec(headerValue);
-    return match ? match[1] : fallback;
-  }
-
-  async function handleExport(fmt) {
-    hideBanner(els.exportError);
-    els.exportLoading.classList.remove("hidden");
-    const buttons = document.querySelectorAll(".btn-export");
-    buttons.forEach((b) => (b.disabled = true));
-
-    try {
-      const mode = els.exportModeSelect.value;
-      const resp = await fetch(`/api/export/${encodeURIComponent(fmt)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          event_ids: state.currentEventIds.length ? state.currentEventIds : null,
-          mode,
-        }),
-      });
-      if (!resp.ok) {
-        const errPayload = await resp.json().catch(() => ({}));
-        throw new Error(errPayload.detail || "Export failed.");
-      }
-
-      const blob = await resp.blob();
-      const filename = extractDownloadFilename(
-        resp.headers.get("Content-Disposition"),
-        `unified_events.${fmt}`
-      );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      showBanner(els.exportError, err.message || "Could not export records.");
-    } finally {
-      els.exportLoading.classList.add("hidden");
-      buttons.forEach((b) => (b.disabled = false));
+      els.fetchBtn.disabled = false;
     }
   }
 
   els.pipelineForm.addEventListener("submit", handleRunPipeline);
-  els.refreshDbBtn.addEventListener("click", loadStoredEvents);
-  document.querySelectorAll(".btn-export").forEach((btn) => {
-    btn.addEventListener("click", () => handleExport(btn.dataset.format));
-  });
+  els.fetchBtn.addEventListener("click", () => runPipeline());
 
   refreshHealth();
-  loadStoredEvents();
 })();

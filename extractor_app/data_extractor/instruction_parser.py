@@ -144,9 +144,14 @@ def _detect_target_section(instruction: str, columns: List[ColumnSpec]) -> Optio
             if candidate not in _GENERIC_SECTION_STOPWORDS:
                 return candidate
 
-    mentions_calendar = bool(re.search(r"\bcalendars?\b", instruction, re.IGNORECASE))
+    mentions_calendars_plural = bool(re.search(r"\bcalendars\b", instruction, re.IGNORECASE))
+    mentions_calendar_fields = any(
+        col.canonical_role in ("Calendar Name", "Calendar Link")
+        or col.name in ("Calendar Name", "Calendar Link")
+        for col in columns
+    )
     mentions_events = bool(re.search(r"\bevents?\b", instruction, re.IGNORECASE))
-    if mentions_calendar and not mentions_events:
+    if (mentions_calendars_plural or mentions_calendar_fields) and not mentions_events:
         has_event_field = any(
             (col.canonical_role in _EVENT_ROLE_INDICATORS)
             or (col.name in _EVENT_ROLE_INDICATORS)
@@ -203,8 +208,11 @@ def parse_instruction(instruction: str) -> ExtractionPlan:
 
     raw_text = instruction.strip()
 
-    # If the user used "with", the field list is after the final "with"
-    if " with " in f" {raw_text.lower()} ":
+    # If the user used "with", the field list is after the final "with".
+    # Without "with", treat plain-English prompt sentences (e.g. "Popular events in San Francisco")
+    # as default Name + Link extraction rather than turning the whole sentence into a column header.
+    has_with = " with " in f" {raw_text.lower()} "
+    if has_with:
         parts = re.split(r"\bwith\b", raw_text, flags=re.IGNORECASE)
         candidate_field_part = parts[-1]
     else:
@@ -216,34 +224,49 @@ def parse_instruction(instruction: str) -> ExtractionPlan:
     planned_columns: List[ColumnSpec] = []
     seen_headers: Set[str] = set()
 
-    for chunk in split_chunks:
-        trimmed = chunk.strip()
-        if not trimmed:
-            continue
-
-        resolved = _resolve_field_spec(trimmed)
-        if not resolved:
-            continue
-
-        base_header, canonical_role, data_type = resolved
-
-        # Never merge or drop a requested field: disambiguate duplicate headers if needed
-        unique_header = base_header
-        if unique_header in seen_headers:
-            suffix_num = 2
-            while f"{base_header} ({suffix_num})" in seen_headers:
-                suffix_num += 1
-            unique_header = f"{base_header} ({suffix_num})"
-
-        seen_headers.add(unique_header)
-        planned_columns.append(
-            ColumnSpec(
-                name=unique_header,
-                data_type=data_type,
-                description=f"Requested field ({canonical_role})",
-                canonical_role=canonical_role,
-            )
+    non_empty_chunks = [c.strip() for c in split_chunks if c.strip()]
+    is_plain_prompt_without_fields = False
+    if not has_with and len(non_empty_chunks) == 1:
+        cleaned_single = _clean_phrase(non_empty_chunks[0])
+        is_exact_field = bool(
+            normalize_compound_phrase(cleaned_single)
+            or (cleaned_single.lower() in {syn for syns in (
+                "name", "title", "date", "time", "location", "host", "link", "url",
+                "event name", "event date", "event time", "event link", "registration link",
+                "host name", "host link", "calendar name", "calendar link", "registration status",
+            ) for syn in (syns,)})
         )
+        if not is_exact_field and (
+            _ITEM_NOUN_RE.search(raw_text)
+            or re.search(r"\b(?:events?|calendars?|hackathons?|conferences?|meetups?|listings?)\b", raw_text, re.IGNORECASE)
+        ):
+            is_plain_prompt_without_fields = True
+
+    if not is_plain_prompt_without_fields:
+        for trimmed in non_empty_chunks:
+            resolved = _resolve_field_spec(trimmed)
+            if not resolved:
+                continue
+
+            base_header, canonical_role, data_type = resolved
+
+            # Never merge or drop a requested field: disambiguate duplicate headers if needed
+            unique_header = base_header
+            if unique_header in seen_headers:
+                suffix_num = 2
+                while f"{base_header} ({suffix_num})" in seen_headers:
+                    suffix_num += 1
+                unique_header = f"{base_header} ({suffix_num})"
+
+            seen_headers.add(unique_header)
+            planned_columns.append(
+                ColumnSpec(
+                    name=unique_header,
+                    data_type=data_type,
+                    description=f"Requested field ({canonical_role})",
+                    canonical_role=canonical_role,
+                )
+            )
 
     # Fallback if parsing yielded no columns
     if not planned_columns:

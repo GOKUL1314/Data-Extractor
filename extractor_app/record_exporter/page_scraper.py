@@ -24,7 +24,7 @@ from app.config import (
     PAGE_FETCH_TIMEOUT_SECONDS,
     USER_AGENT,
 )
-from app.data_extractor.event_identity import event_name_key, event_url_key, resolve_event_link
+from app.data_extractor.event_identity import event_name_key, event_url_key, resolve_event_detail_link, resolve_event_link
 from app.data_extractor.extractor import _extract_json_ld, _format_iso_datetime, _read_structured_event
 from app.data_extractor.field_detectors import detect_registration_status
 from app.db.repository import _to_db_date
@@ -87,10 +87,16 @@ _GENERIC_TITLE_WORDS = {
     "of", "on", "online", "session", "sf", "summit", "tech", "the", "to",
     "virtual", "webinar", "with", "workshop",
 }
+_REGISTRATION_HEADINGS = {"registration", "tickets", "registration status", "get tickets", "event registration"}
+_REGISTRATION_ACTION = re.compile(
+    r"^(?:register(?: now)?|rsvp(?: now)?|(?:get|buy|book) tickets?|official event page)"
+    r"(?: (?:on|via|with) .+)?$", re.I,
+)
 
 
 class EventPageDetails(PageDetails):
     event_fields: dict[str, str] = Field(default_factory=dict, exclude=True)
+    registration_destination: str | None = Field(default=None, exclude=True)
     verified_event: bool = Field(default=False, exclude=True)
     wrong_occurrence: bool = Field(default=False, exclude=True)
 
@@ -446,12 +452,15 @@ def _extract_luma_initial_data_sections(data: Any) -> tuple[str, list[PageSectio
             t_name = _clean_text(str(tk.get("name") or ""))
             if not t_name:
                 continue
-            if tk.get("is_free") or tk.get("cents") in (0, None):
+            cents = tk.get("cents")
+            if tk.get("is_free") is True or cents == 0:
                 price_label = "Free"
-            else:
+            elif isinstance(cents, (int, float)) and cents > 0:
                 currency = str(tk.get("currency") or "usd").upper()
-                price_label = f"{currency} {float(tk['cents']) / 100:.2f}"
-            ticket_lines.append(f"{t_name} ({price_label})")
+                price_label = f"{currency} {cents / 100:.2f}"
+            else:
+                price_label = ""
+            ticket_lines.append(f"{t_name} ({price_label})" if price_label else t_name)
         if ticket_lines:
             sections.append(PageSection(heading="Tickets", content="\n".join(ticket_lines)))
 
@@ -475,21 +484,33 @@ def _is_slug_redirect(initial_url: str, final_url: str) -> bool:
     return _norm(initial_url) != _norm(final_url)
 
 
+def _strip_title_tags(title: str) -> str:
+    stripped = re.sub(r"\[[^\]]{1,30}\]", " ", title or "")
+    return re.sub(r"\s*&\s*", " and ", stripped)
+
+
 def _event_titles_match(
     expected_name: str,
     candidate_name: str,
     *,
     allow_redirected_core: bool = False,
 ) -> bool:
-    expected = event_name_key(expected_name)
-    candidate = event_name_key(candidate_name)
+    expected = event_name_key(_strip_title_tags(expected_name)) or event_name_key(expected_name)
+    candidate = event_name_key(_strip_title_tags(candidate_name)) or event_name_key(candidate_name)
     if not expected or not candidate:
         return False
-    if expected == candidate or f" {expected} " in f" {candidate} ":
-        return True
-    cand_tokens = candidate.split()
-    if len(cand_tokens) >= 3 and len(candidate) >= 15 and f" {candidate} " in f" {expected} ":
-        return True
+    if expected == candidate or f" {expected} " in f" {candidate} " or f" {candidate} " in f" {expected} ":
+        if expected == candidate or f" {expected} " in f" {candidate} ":
+            return True
+        cand_tokens = candidate.split()
+        if (len(cand_tokens) >= 3 and len(candidate) >= 15) or len(set(cand_tokens) - _GENERIC_TITLE_WORDS) >= 2:
+            return True
+    exp_core = set(expected.split()) - _GENERIC_TITLE_WORDS
+    cand_core = set(candidate.split()) - _GENERIC_TITLE_WORDS
+    if exp_core and cand_core:
+        overlap = exp_core & cand_core
+        if len(overlap) >= 2 and len(overlap) / max(len(exp_core), len(cand_core)) >= 0.75:
+            return True
     if allow_redirected_core:
         for segment in re.split(r"[:\-–—|]+", expected_name or ""):
             seg_key = event_name_key(segment)
@@ -506,19 +527,21 @@ def _event_titles_match(
 
 
 def _iso_utc_date_candidates(raw_dt: Any) -> set[datetime.date]:
-    """Returns calendar dates an explicit UTC timestamp can represent across UTC-12..UTC+14."""
+    """Returns calendar dates an explicit timezone-aware ISO timestamp can represent across UTC-12..UTC+14."""
     if not isinstance(raw_dt, str):
         return set()
     text = raw_dt.strip()
-    if not re.search(r"T\d{2}:\d{2}.*(?:Z|\+00:?00)$", text, re.IGNORECASE):
+    if not re.search(r"T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$", text, re.IGNORECASE):
         return set()
     try:
-        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        normalized = re.sub(r"z$", "+00:00", text, flags=re.IGNORECASE)
+        dt = datetime.datetime.fromisoformat(normalized)
     except ValueError:
         return set()
     if dt.tzinfo is None:
         return set()
-    return {(dt + datetime.timedelta(hours=offset)).date() for offset in range(-12, 15)}
+    utc_dt = dt.astimezone(datetime.timezone.utc)
+    return {(utc_dt + datetime.timedelta(hours=offset)).date() for offset in range(-12, 15)}
 
 
 def _record_raw_start_dt(record: dict[str, Any]) -> Any:
@@ -547,7 +570,9 @@ def _record_matches_expected_date(
     return False
 
 
-def _extract_embedded_json_sections(soup: BeautifulSoup) -> tuple[str, list[PageSection]]:
+def _extract_embedded_json_sections(
+    soup: BeautifulSoup, expected_name: str = "", *, redirected_event: bool = False,
+) -> tuple[str, list[PageSection]]:
     """Extracts structured event content from BOTH JSON-LD and __NEXT_DATA__."""
     title = ""
     sections: list[PageSection] = []
@@ -583,6 +608,11 @@ def _extract_embedded_json_sections(soup: BeautifulSoup) -> tuple[str, list[Page
 
     for item in ld_items:
         types = _ld_types(item)
+        if expected_name and any("event" in t for t in types) and not _event_titles_match(
+            expected_name, str(item.get("name") or item.get("headline") or item.get("title") or ""),
+            allow_redirected_core=redirected_event,
+        ):
+            continue
         if "faqpage" in types and isinstance(item.get("mainEntity"), list):
             pairs = []
             for question in item["mainEntity"]:
@@ -702,11 +732,23 @@ def _detail_event_records(soup: BeautifulSoup, url: str) -> list[dict[str, Any]]
         return records
 
     def scan(node: Any, depth: int = 0) -> None:
-        if not isinstance(node, dict) or depth > 7:
+        if depth > 7:
+            return
+        if isinstance(node, list):
+            for child in node[:25]:
+                scan(child, depth + 1)
+            return
+        if not isinstance(node, dict):
             return
         for key, value in node.items():
             if key in ("event", "eventDetails", "event_details") and isinstance(value, dict):
-                record = _read_structured_event(value, url)
+                merged = dict(value)
+                if isinstance(node.get("hosts"), list) and node["hosts"] and isinstance(node["hosts"][0], dict):
+                    merged.setdefault("host", node["hosts"][0])
+                for extra_key in ("ticket_info", "registration_availability", "timezone"):
+                    if extra_key in node and extra_key not in merged:
+                        merged[extra_key] = node[extra_key]
+                record = _read_structured_event(merged, url)
                 if record.get("Name"):
                     records.append(record)
             else:
@@ -717,6 +759,26 @@ def _detail_event_records(soup: BeautifulSoup, url: str) -> list[dict[str, Any]]
     except json.JSONDecodeError:
         pass
     return records
+
+
+def _registration_destination(root: Tag, url: str) -> str | None:
+    """Find the single explicit event registration link in a registration section."""
+    links: set[str] = set()
+    for heading in root.find_all(_HEADING_TAGS):
+        if event_name_key(heading.get_text(" ", strip=True)) not in _REGISTRATION_HEADINGS:
+            continue
+        section = heading.parent
+        if not section or section.find_all(_HEADING_TAGS, limit=2) != [heading]:
+            continue
+        for anchor in section.select("a[href]"):
+            if anchor.has_attr("hidden") or anchor.find_parent(attrs={"hidden": True}):
+                continue
+            label = _clean_text(anchor.get_text(" ", strip=True))
+            if _REGISTRATION_ACTION.fullmatch(label):
+                link = resolve_event_detail_link(anchor.get("href"), url, label)
+                if link and _is_slug_redirect(url, link):
+                    links.add(link)
+    return links.pop() if len(links) == 1 else None
 
 
 def extract_page_details(
@@ -741,7 +803,7 @@ def extract_page_details(
         if og_title and og_title.get("content"):
             title = _clean_text(str(og_title["content"]))
 
-    json_title, json_sections = _extract_embedded_json_sections(soup)
+    json_title, json_sections = _extract_embedded_json_sections(soup, expected_name, redirected_event=redirected_event)
     if not title and json_title:
         title = json_title
 
@@ -782,6 +844,11 @@ def extract_page_details(
                 ):
                     continue
                 fields[field] = val
+        if "host_link" in fields and "host_name" not in fields:
+            linked_names = {item["Host"] for item in candidates
+                            if item.get("Host") and item.get("Host Link") == fields["host_link"]}
+            if len(linked_names) == 1:
+                fields["host_name"] = linked_names.pop()
 
     heading = root.find("h1")
     heading_name = _clean_text(heading.get_text(" ", strip=True)) if heading else ""
@@ -792,6 +859,7 @@ def extract_page_details(
         wrong_occurrence = True
     start = soup.select_one('[itemprop="startDate"][datetime], [itemprop="startDate"][content], meta[property="event:start_time"]')
     identified_by_markup = bool(not expected and heading_name and start)
+    registration_destination = None
     if heading_matches or candidates or identified_by_markup:
         if heading_matches or identified_by_markup:
             fields.setdefault("event_name", heading_name)
@@ -816,6 +884,8 @@ def extract_page_details(
             host_link = resolve_event_link(anchor.get("href"), url) if anchor else None
             if host_link:
                 fields.setdefault("host_link", host_link)
+        if not wrong_occurrence and (heading_matches or candidates or identified_by_markup or not heading_name):
+            registration_destination = _registration_destination(root, url)
     _remove_noise(root)
 
     tokens = _extract_tokens(root)
@@ -841,7 +911,7 @@ def extract_page_details(
             heading_key = event_name_key(section.heading)
             if heading_key in ("location", "venue", "address") and section.content.strip():
                 fields.setdefault("location", " ".join(section.content.split()))
-            elif heading_key in ("registration", "tickets", "registration status"):
+            elif heading_key in _REGISTRATION_HEADINGS:
                 status = detect_registration_status(section.content)
                 if status:
                     fields.setdefault("registration_status", status)
@@ -852,6 +922,7 @@ def extract_page_details(
         fetch_status="ok" if (sections or title) else "empty",
         sections=sections,
         event_fields=fields,
+        registration_destination=registration_destination,
         verified_event=bool((structured_name or identified_by_markup) and not wrong_occurrence),
         wrong_occurrence=wrong_occurrence,
     )
@@ -865,6 +936,8 @@ def format_event_information(details: PageDetails) -> str:
     for sec in details.sections:
         if not _section_error(sec):
             parts.append(f"## {sec.heading}\n{sec.content}")
+    if isinstance(details, EventPageDetails) and details.registration_destination:
+        parts.append(f"## Registration link\n{details.registration_destination}")
     if not parts:
         return "No additional sections extracted."
     return "\n\n".join(parts)
@@ -911,12 +984,14 @@ def _detail_outcome(
     name = event_name_key(expected_name)
     if name and not _event_titles_match(expected_name, details.title, allow_redirected_core=redirected_event):
         soup = BeautifulSoup(html, "html.parser")
-        labels = [tag.get_text(" ", strip=True) for tag in soup.select("h1, h2, h3")]
+        headings = soup.select("h1")
+        labels = [tag.get_text(" ", strip=True) for tag in headings or soup.select("h2, h3")]
         meta = soup.find("meta", attrs={"property": "og:title"})
         if meta:
             labels.append(str(meta.get("content", "")))
-        json_title, _ = _extract_embedded_json_sections(soup)
-        labels.append(json_title)
+        if not headings:
+            json_title, _ = _extract_embedded_json_sections(soup, expected_name, redirected_event=redirected_event)
+            labels.append(json_title)
         if not any(
             _event_titles_match(expected_name, label, allow_redirected_core=redirected_event)
             for label in labels
@@ -1421,20 +1496,28 @@ async def fetch_page_details(
             _raise_for_soft_rate_limit(outcome, final_url)
 
             if outcome != "ok" or _needs_browser_fallback(html, details):
+                fallback_url = cleaned_url if outcome != "ok" else final_url
                 try:
-                    if browser_semaphore is not None:
-                        async with browser_semaphore:
+                    if rate_limiter is not None:
+                        host_sem = await rate_limiter.acquire(cleaned_url)
+                    try:
+                        if browser_semaphore is not None:
+                            async with browser_semaphore:
+                                pw_url, pw_html = await _fetch_html_playwright(
+                                    fallback_url,
+                                    browser_pool=browser_pool,
+                                    expected_name=expected_name,
+                                )
+                        else:
                             pw_url, pw_html = await _fetch_html_playwright(
-                                final_url,
+                                fallback_url,
                                 browser_pool=browser_pool,
                                 expected_name=expected_name,
                             )
-                    else:
-                        pw_url, pw_html = await _fetch_html_playwright(
-                            final_url,
-                            browser_pool=browser_pool,
-                            expected_name=expected_name,
-                        )
+                    finally:
+                        if host_sem is not None:
+                            host_sem.release()
+                            host_sem = None
                     pw_redirected = _is_slug_redirect(cleaned_url, pw_url)
                     pw_details = extract_page_details(
                         pw_html,
@@ -1523,19 +1606,26 @@ async def fetch_page_details(
             # Try Playwright fallback once when static HTTP is blocked (403)
             if status_code == 403:
                 try:
-                    if browser_semaphore is not None:
-                        async with browser_semaphore:
+                    if rate_limiter is not None:
+                        host_sem = await rate_limiter.acquire(cleaned_url)
+                    try:
+                        if browser_semaphore is not None:
+                            async with browser_semaphore:
+                                pw_url, pw_html = await _fetch_html_playwright(
+                                    cleaned_url,
+                                    browser_pool=browser_pool,
+                                    expected_name=expected_name,
+                                )
+                        else:
                             pw_url, pw_html = await _fetch_html_playwright(
                                 cleaned_url,
                                 browser_pool=browser_pool,
                                 expected_name=expected_name,
                             )
-                    else:
-                        pw_url, pw_html = await _fetch_html_playwright(
-                            cleaned_url,
-                            browser_pool=browser_pool,
-                            expected_name=expected_name,
-                        )
+                    finally:
+                        if host_sem is not None:
+                            host_sem.release()
+                            host_sem = None
                     pw_redirected = _is_slug_redirect(cleaned_url, pw_url)
                     pw_details = extract_page_details(
                         pw_html,
@@ -1548,7 +1638,15 @@ async def fetch_page_details(
                     _raise_for_soft_rate_limit(pw_outcome, pw_url)
                     if pw_outcome == "ok":
                         pw_details.fetch_status = "ok"
+                        if rate_limiter is not None:
+                            await rate_limiter.record_success(cleaned_url)
                         return pw_details
+                    if isinstance(pw_details, EventPageDetails) and pw_details.verified_event and pw_details.event_fields:
+                        pw_details.fetch_status = pw_outcome
+                        return pw_details
+                except _RateLimitDeferred:
+                    last_error = "HTTP 429"
+                    break
                 except httpx.HTTPStatusError as browser_exc:
                     if browser_exc.response.status_code == 429:
                         exc = browser_exc

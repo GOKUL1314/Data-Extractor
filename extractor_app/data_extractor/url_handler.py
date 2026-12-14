@@ -60,6 +60,19 @@ def clean_url(raw_url: str) -> Optional[str]:
         return None
 
 
+def _split_url_line(line: str) -> List[str]:
+    """Splits a single input line into candidate URL chunks without breaking query commas/semicolons."""
+    chunks = [p.strip() for p in re.split(r"[,;]+(?=\s|$)|[,;\s]+(?=https?://)", line) if p.strip()]
+    parts: List[str] = []
+    for chunk in chunks:
+        # Only split bare comma/semicolon-separated domain lists that have no query or fragment.
+        if ("?" not in chunk and "#" not in chunk) and not re.search(r"https?://", chunk, re.IGNORECASE):
+            parts.extend(sub.strip() for sub in re.split(r"[,;]+", chunk) if sub.strip())
+        else:
+            parts.append(chunk)
+    return parts
+
+
 def process_url_input(raw_input: str) -> List[str]:
     """
     Processes multiline or comma/space-separated raw text into a deduplicated list of valid URLs.
@@ -78,9 +91,7 @@ def process_url_input(raw_input: str) -> List[str]:
     seen = set()
 
     for line in lines:
-        # Also allow comma-separated URLs on a single line
-        parts = [p for p in re.split(r"[,;]+", line) if p.strip()]
-        for part in parts:
+        for part in _split_url_line(line):
             cleaned = clean_url(part)
             if cleaned and cleaned not in seen:
                 seen.add(cleaned)

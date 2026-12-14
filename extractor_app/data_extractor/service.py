@@ -27,6 +27,7 @@ from app.data_extractor.fetcher import (
 from app.data_extractor.instruction_parser import build_unified_event_plan
 from app.data_extractor.region_utils import (
     infer_region_from_instruction,
+    infer_region_from_location,
     infer_region_from_url,
     normalize_region_name,
     resolve_event_region,
@@ -99,29 +100,39 @@ def _is_http_link(url: str) -> bool:
 def deduplicate_rows_by_link(
     rows: List[Row], link_column: str = "Registration Link", plan: Optional[ExtractionPlan] = None,
 ) -> Tuple[List[Row], int]:
-    """Deduplicates extracted Row objects based on their primary item link."""
+    """Deduplicates events by link and source, and calendar rows by link."""
     unique_rows: List[Row] = []
-    by_link: Dict[str, int] = {}
+    by_link: Dict[str | Tuple[str, str], int] = {}
     by_name: Dict[str, List[int]] = {}
+    calendars = plan is not None and plan.target_section == "calendars"
 
     for row in rows:
         link_val = _clean_nullable(row.data.get(link_column)) or _clean_nullable(row.data.get("Link"))
-        key = _canonical_event_link_key(link_val) if link_val and _is_http_link(link_val) else ""
+        link_key = _canonical_event_link_key(link_val) if link_val and _is_http_link(link_val) else ""
+        record = map_row_to_db_record(row, plan) if plan is not None and not calendars else None
+        key: str | Tuple[str, str] = link_key
+        if link_key and not calendars:
+            source = (record["source_website"] if record is not None else
+                      _clean_nullable(row.data.get("Source Website")) or _clean_nullable(row.source_url))
+            key = (link_key, source or "")
         index = by_link.get(key)
-        if plan is not None and plan.target_section != "calendars":
-            record = map_row_to_db_record(row, plan)
+        if record is not None:
             name = event_name_key(record["event_name"])
             date = _to_db_date(record["event_date"])
             if index is None and name:
-                matches = [
-                    i for i in by_name.get(name, [])
-                    if same_event_occurrence(map_row_to_db_record(unique_rows[i], plan), record)
-                    or (unique_rows[i].source_url == row.source_url
-                        and (not date or _to_db_date(map_row_to_db_record(unique_rows[i], plan)["event_date"]) in (None, date))
-                        and set(unique_rows[i].data.get("__event_identifiers__", [])).intersection(
+                matches = []
+                for i in by_name.get(name, []):
+                    previous = unique_rows[i]
+                    previous_record = map_row_to_db_record(previous, plan)
+                    if same_event_occurrence(previous_record, record) or (
+                        previous.source_url == row.source_url
+                        and previous_record["source_website"] == record["source_website"]
+                        and (not date or _to_db_date(previous_record["event_date"]) in (None, date))
+                        and set(previous.data.get("__event_identifiers__", [])).intersection(
                             row.data.get("__event_identifiers__", [])
-                        ))
-                ]
+                        )
+                    ):
+                        matches.append(i)
                 if len(matches) == 1:
                     index = matches[0]
             if index is None and name:
@@ -171,7 +182,11 @@ def filter_rows_by_topic(rows: List[Row], plan: ExtractionPlan) -> Tuple[List[Ro
         r"\b(?:" + "|".join(re.escape(kw) for kw in keywords) + r")\b",
         re.IGNORECASE,
     )
-    kept = [r for r in rows if pattern.search(str(r.data.get(name_col, "")))]
+    kept = [
+        r for r in rows
+        if pattern.search(str(r.data.get(name_col, "")))
+        or (r.data.get("Category") not in (None, "", "Not found") and pattern.search(str(r.data.get("Category", ""))))
+    ]
     removed = len(rows) - len(kept)
     logger.info(f"Topic filter '{plan.topic}' on '{name_col}': kept {len(kept)}/{len(rows)} ({removed} removed).")
     return kept, removed
@@ -218,12 +233,11 @@ def map_row_to_db_record(
     geo_city = _clean_nullable(row.data.get("__geo_city__"))
     region_val = (
         normalize_region_name(extracted_region)
+        or infer_region_from_location(geo_city)
+        or normalize_region_name(geo_city)
         or infer_region_from_url(source_website)
+        or infer_region_from_location(location_val)
         or normalize_region_name(default_region)
-        or resolve_event_region(
-            source_url=source_website,
-            location=geo_city or location_val,
-        )
     )
 
     return {
@@ -287,6 +301,7 @@ def _extract_listing_pages(
         if not ok:
             errors[url] = html
             return True
+        errors.pop(url, None)
         try:
             rows, strategy, diagnostics = extract_rows_from_text(
                 html, url, plan, manual_selectors=manual_selectors, page_url=_parse_fetch_metadata(html).get("final_url"),
@@ -495,7 +510,7 @@ def finalize_calendar_summary_after_enrichment(
         total_updated = inline_updated + enriched_existing
         raw_dups = int(copy_item.get("duplicate_count", 0) or 0)
         copy_item["updated_count"] = total_updated
-        copy_item["duplicate_count"] = max(0, raw_dups - total_updated)
+        copy_item["duplicate_count"] = max(0, raw_dups - enriched_existing)
 
         existing_failures = list(copy_item.get("failed_events") or [])
         seen_fail_keys = {
@@ -525,6 +540,9 @@ def extract_events_from_stored_calendars(
     default_region: Optional[str] = None,
     progress_callback: Optional[Callable[[str, float, Optional[Dict[str, Any]]], None]] = None,
     include_past_tabs: bool = False,
+    *,
+    on_calendar_result: Optional[Callable[[str, int, int], None]] = None,
+    apply_topic_filter: bool = False,
 ) -> Dict[str, Any]:
     """
     1. Queries the `calenders` table for stored `calender_link` URLs (skips if empty).
@@ -559,12 +577,13 @@ def extract_events_from_stored_calendars(
 
     emit(f"Checking {len(cal_urls)} stored calendar URL(s) for events...", 0.88)
     try:
-        fetched_map = fetch_pages_batch(cal_urls, include_past_tabs=include_past_tabs)
+        fetched_map = fetch_pages_batch(cal_urls, include_past_tabs=include_past_tabs, paginate_api=True)
     except Exception as exc:
         logger.warning(f"Calendar batch fetch encountered an error: {exc}")
         fetched_map = {u: (False, str(exc)) for u in cal_urls}
 
-    cal_plan = build_unified_event_plan("Popular events")
+    cal_plan = build_unified_event_plan(instruction or "Popular events")
+    cal_plan.target_section = None
     region_fallback = normalize_region_name(default_region) or infer_region_from_instruction(instruction)
 
     calendar_results: List[Dict[str, Any]] = []
@@ -712,6 +731,39 @@ def extract_events_from_stored_calendars(
             continue
 
         _normalize_extracted_rows(extracted, cal_plan)
+        if apply_topic_filter and cal_plan.topic and cal_plan.topic in TOPIC_KEYWORDS:
+            extracted, _ = filter_rows_by_topic(extracted, cal_plan)
+            detected_on_page = len(extracted)
+            if not extracted:
+                empty_count += 1
+                calendar_results.append(
+                    {
+                        "url": cal_url,
+                        "status": "empty",
+                        "rows_found": 0,
+                        "detected_on_page": 0,
+                        "inserted_count": 0,
+                        "updated_count": 0,
+                        "duplicate_count": 0,
+                        "failed_count": 0,
+                        "failed_events": [],
+                        "pending_backfill_ids": [],
+                        "enrichment_target_ids": [],
+                        "target_url_by_id": {},
+                        "strategy": strategy_used,
+                        "available_tabs": tabs,
+                        "active_tab": active_tab,
+                        "checked_past_tab": checked_past,
+                        "pagination_has_more": fetch_meta.get("pagination_has_more"),
+                        "load_more_clicks": fetch_meta.get("load_more_clicks", 0),
+                        "api_payloads": fetch_meta.get("api_payloads", 0),
+                    }
+                )
+                emit(
+                    f"Calendar {idx}/{total_cals}: 0 matching events on {cal_url}",
+                    0.88 + 0.08 * (idx / total_cals),
+                )
+                continue
         db_records = [
             map_row_to_db_record(r, cal_plan, default_region=cal_region)
             for r in extracted
@@ -773,10 +825,13 @@ def extract_events_from_stored_calendars(
                 "dom_cards_preserved": fetch_meta.get("dom_cards_preserved", 0),
             }
         )
+        if on_calendar_result:
+            on_calendar_result(cal_url, detected_on_page, cal_inserted)
         emit(
             f"Calendar {idx}/{total_cals}: detected {detected_on_page}, "
             f"inserted {cal_inserted}, duplicates {cal_dups}, queued backfill {len(cal_pending_backfill)}",
             0.88 + 0.08 * (idx / total_cals),
+            {"inserted_events": db_summary["inserted_events"]},
         )
 
     summary_report = format_calendar_summary_report(calendar_results)
@@ -834,7 +889,22 @@ def extract_and_store_events(
     if not urls:
         raise ValueError(explain_invalid_urls(raw_urls))
 
-    emit("Building unified extraction plan...", 0.10)
+    source_counts: Dict[str, Dict[str, Any]] = {
+        url: {"url": url, "extracted_count": 0, "inserted_count": 0} for url in urls
+    }
+    independent_calendar_counts = {
+        "label": "Independently processed stored calendars",
+        "extracted_count": 0,
+        "inserted_count": 0,
+    }
+
+    def source_summary() -> List[Dict[str, Any]]:
+        summary = [counts.copy() for counts in source_counts.values()]
+        if independent_calendar_counts["extracted_count"] or independent_calendar_counts["inserted_count"]:
+            summary.append(independent_calendar_counts.copy())
+        return summary
+
+    emit("Building unified extraction plan...", 0.10, {"source_summary": source_summary()})
     plan = build_unified_event_plan(instruction)
 
     emit(f"Fetching {len(urls)} listing website(s)...", 0.20)
@@ -842,14 +912,15 @@ def extract_and_store_events(
 
     site_results: List[Result] = []
     all_rows: List[Row] = []
+    submitted_url_by_row: Dict[int, str] = {}
     all_calendars: List[Dict[str, str]] = []
-    seen_calendar_keys: set[str] = set()
+    submitted_urls_by_calendar: Dict[str, List[str]] = {}
     site_region_map: Dict[str, Optional[str]] = {}
     total_sites = len(urls)
     link_column = _primary_link_column(plan)
     dropped_duplicates = 0
 
-    def _collect_calendar(cal_name_raw: Any, cal_link_raw: Any) -> None:
+    def _collect_calendar(submitted_url: str, cal_name_raw: Any, cal_link_raw: Any) -> None:
         cal_name = _clean_nullable(cal_name_raw)
         cal_link = _clean_nullable(cal_link_raw)
         if not cal_name or not cal_link:
@@ -857,9 +928,12 @@ def extract_and_store_events(
         if len(cal_link) > 10:
             cal_link = cal_link.rstrip("/")
         norm_key = _canonical_event_link_key(cal_link)
-        if norm_key in seen_calendar_keys:
+        sources = submitted_urls_by_calendar.setdefault(norm_key, [])
+        if sources:
+            if submitted_url not in sources:
+                sources.append(submitted_url)
             return
-        seen_calendar_keys.add(norm_key)
+        sources.append(submitted_url)
         all_calendars.append({"calender_name": cal_name, "calender_link": cal_link})
 
     for idx, url in enumerate(urls, start=1):
@@ -890,12 +964,13 @@ def extract_and_store_events(
         try:
             site_info = classify_site(url, content)
             site_region_map[url] = resolve_event_region(source_url=url, html=content, instruction=instruction)
+            name_col = _select_item_name_column(plan) or "Name"
             while pages:
                 site_region_map.setdefault(page_url, site_region_map[url])
                 next_url = None
                 # HTTP and Chromium are two views of one HTML page.
                 page_records = frozenset(
-                    tuple(str(row.data.get(key) or "") for key in (link_column, "Name", "Date", "Time"))
+                    tuple(str(row.data.get(key) or "") for key in (link_column, name_col, "Date", "Time"))
                     for _, rows, _, _ in pages for row in rows
                 )
                 if page_records and page_records in seen_page_records:
@@ -905,17 +980,21 @@ def extract_and_store_events(
                     seen_page_records.add(page_records)
                 html_pages += 1
                 for html, rows, strategy, diag in reversed(pages):
+                    for row in rows:
+                        row.source_url = url
+                        if "Source Website" in row.data:
+                            row.data["Source Website"] = url
                     site_rows.extend(rows)
                     if rows and not diagnostics.get("column_sources"):
                         strategy_used, diagnostics = strategy, diag
-                    for cal in extract_calendars_from_html(html, page_url):
-                        _collect_calendar(cal.get("calender_name"), cal.get("calender_link"))
-                        found_calendars = True
                     metadata = _parse_fetch_metadata(html)
+                    final_url = metadata.get("final_url") or page_url
+                    for cal in extract_calendars_from_html(html, final_url):
+                        _collect_calendar(url, cal.get("calender_name"), cal.get("calender_link"))
+                        found_calendars = True
                     api_report = metadata.get("api_pagination") or {}
                     api_pages += api_report.get("pages_fetched", 0)
                     stop_reasons.extend(api_report.get("stop_reasons", []))
-                    final_url = metadata.get("final_url") or page_url
                     next_url = next_url or next_listing_page(html, final_url)
                 if not next_url:
                     break
@@ -952,6 +1031,7 @@ def extract_and_store_events(
         if plan.target_section == "calendars":
             for cal_row in extracted:
                 _collect_calendar(
+                    url,
                     cal_row.data.get("Calendar Name") or cal_row.data.get("Name"),
                     cal_row.data.get("Calendar Link") or cal_row.data.get("Link"),
                 )
@@ -971,6 +1051,9 @@ def extract_and_store_events(
         site_results.append(res)
         if plan.target_section != "calendars":
             all_rows.extend(extracted)
+            # The same paginated page can be reached from different submitted URLs.
+            submitted_url_by_row.update((id(row), url) for row in extracted)
+            source_counts[url]["extracted_count"] = len(extracted)
         emit(
             listing_message,
             0.20 + 0.45 * (idx / total_sites),
@@ -979,6 +1062,7 @@ def extract_and_store_events(
                 "status": status,
                 "count": len(extracted),
                 "strategy": strategy_used,
+                "source_summary": source_summary(),
             },
         )
 
@@ -1003,8 +1087,22 @@ def extract_and_store_events(
     if topic_filter_applied:
         all_rows, topic_filter_removed = filter_rows_by_topic(all_rows, plan)
 
+    db_records = [
+        {
+            **map_row_to_db_record(row, plan, default_region=site_region_map.get(row.source_url or "")),
+            "submitted_url": submitted_url_by_row[id(row)],
+        }
+        for row in all_rows
+    ]
+    # Use the same surviving listing records as Phase A's overall counter.
+    for counts in source_counts.values():
+        counts["extracted_count"] = 0
+    for record in db_records:
+        source_counts[record["submitted_url"]]["extracted_count"] += 1
+
     db_summary: Dict[str, Any] = {
         "inserted_count": 0,
+        "inserted_events": [],
         "updated_count": 0,
         "duplicate_count": 0,
         "inserted_ids": [],
@@ -1017,12 +1115,30 @@ def extract_and_store_events(
         "failed_events": [],
     }
     if all_rows:
-        emit(f"Inserting {len(all_rows)} extracted event(s) into PostgreSQL...", 0.80)
-        db_records = [
-            map_row_to_db_record(r, plan, default_region=site_region_map.get(r.source_url or ""))
-            for r in all_rows
-        ]
+        emit(
+            f"Inserting {len(all_rows)} extracted event(s) into PostgreSQL...",
+            0.80,
+            {"source_summary": source_summary()},
+        )
         db_summary = insert_events_batch(db_records)
+        for url, count in db_summary["inserted_count_by_submitted_url"].items():
+            source_counts[url]["inserted_count"] = count
+
+    emit(
+        f"Saved {db_summary['inserted_count']} new event(s) from submitted URLs.",
+        0.85,
+        {"source_summary": source_summary(), "inserted_events": db_summary["inserted_events"]},
+    )
+
+    def record_calendar_result(cal_url: str, extracted_count: int, inserted_count: int) -> None:
+        sources = submitted_urls_by_calendar.get(_canonical_event_link_key(cal_url))
+        # Credit a shared calendar once, to its first discoverer in submission order.
+        counts = source_counts[sources[0]] if sources else independent_calendar_counts
+        counts["extracted_count"] += extracted_count
+        counts["inserted_count"] += inserted_count
+
+    def emit_calendar_progress(msg: str, pct: float, payload: Optional[Dict[str, Any]]) -> None:
+        emit(msg, pct, {**(payload or {}), "source_summary": source_summary()})
 
     # Check stored `calenders` URLs for additional events and insert non-duplicates into `events`
     default_cal_region = next((r for r in site_region_map.values() if r), None) or infer_region_from_instruction(instruction)
@@ -1030,7 +1146,9 @@ def extract_and_store_events(
         instruction=instruction,
         skip_urls=set(urls),
         default_region=default_cal_region,
-        progress_callback=progress_callback,
+        progress_callback=emit_calendar_progress if progress_callback else None,
+        on_calendar_result=record_calendar_result,
+        apply_topic_filter=topic_filter_applied,
     )
 
     total_extracted = len(all_rows) + cal_events_summary["extracted_count"]
@@ -1069,6 +1187,7 @@ def extract_and_store_events(
     return {
         "plan": plan,
         "site_results": site_results,
+        "source_summary": source_summary(),
         "extracted_count": total_extracted,
         "in_scrape_duplicates_removed": dropped_duplicates,
         "topic_filter_applied": topic_filter_applied,

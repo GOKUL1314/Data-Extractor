@@ -10,6 +10,7 @@ from app.data_extractor.date_utils import MONTH_MAP, WEEKDAY_MAP
 _AUXILIARY_LABEL = re.compile(
     r"^(?:(?:add|save) (?:this event )?to (?:my |your )?calendar|download (?:calendar|ics|ical)|"
     r"share(?: this event| event| on .+)?|copy (?:the )?link|see all|view all|load more|next(?: page)?|previous(?: page)?|"
+    r"list your event|hosting an event\?(?: .+)?|"
     r"sign in|log in|sign up|home|menu)[.!]?$", re.I,
 )
 _AUXILIARY_PATHS = {"ical", "icalendar", "add-to-calendar", "calendar-download", "download-ics", "share", "sharer.php", "sharearticle"}
@@ -59,9 +60,16 @@ def resolve_event_detail_link(value: object, source_url: str, *labels: str) -> s
     if not url or any(_AUXILIARY_LABEL.fullmatch(" ".join(label.split())) for label in labels):
         return None
     parts = urlsplit(url)
+    try:
+        hostname = (parts.hostname or "").rstrip(".").encode("idna")
+    except UnicodeError:
+        return None
+    if len(hostname) > 253 or not re.fullmatch(rb"[a-zA-Z0-9_.:-]+", hostname):
+        return None
     path = unquote(parts.path).strip("/").lower()
     segments = path.split("/")
     if (segments[0] in _NAVIGATION_PATHS or _AUXILIARY_PATHS.intersection(segments)
+        or path in ("event/create", "events/create")
         or path.endswith((".ics", ".ical", ".icalendar")) or path.startswith("intent/tweet")
         or any(key.lower() in ("format", "output") and value.lower() in ("ics", "ical", "icalendar")
                or key.lower() == "action" and value.lower() == "template" and "calendar" in url.lower()

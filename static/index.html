@@ -53,9 +53,9 @@
             <input type="checkbox" id="topic-filter-checkbox" checked />
             Apply topic keyword filter when a topic is named (e.g. "tech events")
           </label>
-          <div class="btn-group">
-            <button type="button" class="btn btn-secondary" id="refresh-db-btn">Load Saved DB Events</button>
+          <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="start-btn">Start Extraction &amp; Enrichment</button>
+            <button type="button" class="btn btn-secondary" id="fetch-btn" aria-label="Fetch event details">Fetch</button>
           </div>
         </div>
       </form>
@@ -109,15 +109,15 @@
           <p class="stage-msg" id="enrich-msg">Waiting for database insertion...</p>
           <div class="metrics-row">
             <div class="metric-chip">
-              <span class="metric-label">Awaiting Enrichment</span>
+              <span class="metric-label" id="label-awaiting">Awaiting Enrichment</span>
               <span class="metric-val" id="metric-awaiting">0</span>
             </div>
             <div class="metric-chip success">
-              <span class="metric-label">Enriched</span>
+              <span class="metric-label" id="label-enriched">Enriched</span>
               <span class="metric-val" id="metric-enriched">0</span>
             </div>
             <div class="metric-chip warn">
-              <span class="metric-label">Failed / Skipped</span>
+              <span class="metric-label" id="label-failed-skipped">Failed / Skipped</span>
               <span class="metric-val" id="metric-failed-skipped">0</span>
             </div>
           </div>
@@ -128,33 +128,51 @@
       <div id="enrichment-failures" class="failures-box hidden"></div>
     </section>
 
-    <!-- Results & Export Panel -->
-    <section class="panel hidden" id="panel-results">
-      <div class="results-header">
-        <div>
-          <div class="panel-header compact">
-            <span class="step-badge">3. PostgreSQL Results</span>
-            <h2>Stored &amp; Enriched Events (<span id="results-count">0</span>)</h2>
-          </div>
-          <p class="field-help" id="results-subtitle">Showing live rows from the PostgreSQL <code>events</code> table.</p>
-        </div>
-
-        <div class="export-controls">
-          <select id="export-mode-select" class="select-input compact-select" aria-label="Export mode">
-            <option value="summary">Combined Report (All Rows)</option>
-            <option value="individual">Per-Event Files (ZIP)</option>
-          </select>
-          <button type="button" class="btn btn-export" data-format="xlsx">Excel (.xlsx)</button>
-          <button type="button" class="btn btn-export" data-format="csv">CSV</button>
-          <button type="button" class="btn btn-export" data-format="json">JSON</button>
-          <button type="button" class="btn btn-export" data-format="pdf">PDF</button>
-        </div>
+    <section class="panel hidden" id="panel-source-summary" aria-labelledby="source-summary-title">
+      <div class="panel-header">
+        <h2 id="source-summary-title">Source-wise Extraction Summary</h2>
       </div>
+      <div class="table-scroll">
+        <table class="source-summary-table">
+          <thead>
+            <tr>
+              <th scope="col">Source Link</th>
+              <th scope="col">Extracted Events (Including Calendar Events)</th>
+              <th scope="col">Newly Inserted Events</th>
+            </tr>
+          </thead>
+          <tbody id="source-summary-rows"></tbody>
+          <tfoot>
+            <tr>
+              <th scope="row">Total</th>
+              <td id="source-summary-extracted">0</td>
+              <td id="source-summary-inserted">0</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </section>
 
-      <div class="status-banner info hidden" id="export-loading">Generating export...</div>
-      <div class="status-banner error hidden" id="export-error" role="alert"></div>
-
-      <div class="table-scroll" id="results-table-wrap"></div>
+    <section class="panel hidden" id="panel-live-extraction" aria-labelledby="live-extraction-title">
+      <div class="panel-header">
+        <h2 id="live-extraction-title">Live Extraction Results (<span id="live-extraction-count">0</span>)</h2>
+      </div>
+      <p class="field-help" id="live-extraction-status" role="status"></p>
+      <div class="table-scroll hidden" id="live-extraction-table-wrap">
+        <table class="live-extraction-table">
+          <thead>
+            <tr>
+              <th scope="col">Event</th>
+              <th scope="col">Date</th>
+              <th scope="col">Time</th>
+              <th scope="col">Location</th>
+              <th scope="col">Registration Link</th>
+              <th scope="col">Source Link</th>
+            </tr>
+          </thead>
+          <tbody id="live-extraction-rows"></tbody>
+        </table>
+      </div>
     </section>
   </main>
 

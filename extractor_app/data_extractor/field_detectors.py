@@ -7,7 +7,7 @@ from typing import Dict, List, Optional
 from urllib.parse import urljoin
 from bs4 import Tag
 
-from app.data_extractor.event_identity import is_event_name, resolve_event_detail_link
+from app.data_extractor.event_identity import event_url_key, is_event_name, resolve_event_detail_link
 
 # Regex patterns for field detection
 DATE_PATTERNS = [
@@ -24,7 +24,7 @@ DATE_PATTERNS = [
 TIME_PATTERNS = [
     # 12-hour or 24-hour clock time (e.g., 5:30 PM, 17:00, 12:30pm, 9 AM)
     r"\b\d{1,2}:\d{2}\s*(?:[aApP]\.?[mM]\.?)?\b",
-    r"\b\d{1,2}\s*[aApP]\.?[mM]\.\b",
+    r"\b\d{1,2}\s*[aApP]\.?[mM]\.?\b",
 ]
 
 PRICE_PATTERNS = [
@@ -210,6 +210,28 @@ def detect_location(text: str) -> Optional[str]:
     return None
 
 
+_ACTION_NOISE_RE = re.compile(
+    r"^(?:register|rsvp|apply|follow|unfollow|share|save|bookmark|learn more|view details|see details|"
+    r"read more|details|buy tickets?|get tickets?|book now|sign up|sign in|log in)[.! ]*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_node_text(tag: Tag) -> str:
+    return " ".join(tag.get_text(" ", strip=True).split())
+
+
+def _has_class_keyword(classes: object, keywords: tuple[str, ...]) -> bool:
+    if not classes:
+        return False
+    class_list = classes if isinstance(classes, list) else [str(classes)]
+    tokens: set[str] = set()
+    for cls in class_list:
+        spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(cls))
+        tokens.update(tok.lower() for tok in re.split(r"[^a-zA-Z0-9]+", spaced) if tok)
+    return any(kw in tokens for kw in keywords)
+
+
 def extract_fields_from_dom_node(
     node: Tag,
     base_url: str,
@@ -233,18 +255,28 @@ def extract_fields_from_dom_node(
 
     # 1. Link & Name from <a> tags
     chosen_link: Optional[Tag] = None
+    action_link: Optional[Tag] = None
+    base_url_key = event_url_key(base_url) if base_url else ""
     anchors = [node] if node.name == "a" and node.get("href") else node.find_all("a", href=True)
-    links = [
-        anchor for anchor in anchors
-        if not anchor.has_attr("download") and not anchor.get("type", "").lower().startswith("text/calendar")
-        and not anchor.find_parent("nav")
-        and resolve_event_detail_link(anchor["href"], base_url, anchor.get("aria-label") or anchor.get_text(" ", strip=True),
-                                      anchor.get("title") or "")
-    ]
+    links: List[Tag] = []
+    for anchor in anchors:
+        if anchor.has_attr("download") or anchor.get("type", "").lower().startswith("text/calendar") or anchor.find_parent("nav"):
+            continue
+        resolved = resolve_event_detail_link(
+            anchor["href"],
+            base_url,
+            anchor.get("aria-label") or _clean_node_text(anchor),
+            anchor.get("title") or "",
+        )
+        if not resolved:
+            continue
+        if base_url_key and event_url_key(resolved) == base_url_key:
+            continue
+        links.append(anchor)
     if links:
         # Prefer an explicit registration action before a general detail link.
         for lk in links:
-            text = (lk.get("aria-label") or lk.get_text(" ", strip=True)).lower()
+            text = (lk.get("aria-label") or _clean_node_text(lk)).lower()
             if re.match(r"^(register\b|rsvp\b|get tickets?\b|buy tickets?\b|book now\b|apply\b)", text):
                 chosen_link = lk
                 break
@@ -279,48 +311,83 @@ def extract_fields_from_dom_node(
     # If Name not found from aria-label, check headings (h1..h6)
     if "Name" not in extracted:
         heading = node.find(["h1", "h2", "h3", "h4", "h5", "h6"])
-        if heading and is_event_name(heading.get_text(" ", strip=True)):
-            extracted["Name"] = heading.get_text(strip=True)
+        if heading:
+            heading_txt = _clean_node_text(heading)
+            if is_event_name(heading_txt):
+                extracted["Name"] = heading_txt
 
     # If Name still not found, check elements with title/name class
     if "Name" not in extracted:
-        title_tag = node.find(class_=lambda c: c and any(k in str(c).lower() for k in ("title", "headline", "name")))
-        if title_tag and is_event_name(title_tag.get_text(" ", strip=True)):
-            extracted["Name"] = title_tag.get_text(strip=True)
+        title_tag = node.find(class_=lambda c: _has_class_keyword(c, ("title", "headline", "name")))
+        if title_tag:
+            title_txt = _clean_node_text(title_tag)
+            if is_event_name(title_txt):
+                extracted["Name"] = title_txt
 
-    # Fallback Name: chosen link text
-    if "Name" not in extracted and chosen_link and chosen_link is not action_link:
-        label = chosen_link.get_text(" ", strip=True)
-        if is_event_name(label):
-            extracted["Name"] = label
+    # Fallback Name: chosen link text, or non-action anchor text inside the card (including self-links)
+    if "Name" not in extracted:
+        name_anchor = chosen_link if (chosen_link and chosen_link is not action_link) else next(
+            (lk for lk in links if lk is not action_link),
+            next(
+                (
+                    lk for lk in anchors
+                    if not lk.find_parent("nav")
+                    and not _ACTION_NOISE_RE.match(_clean_node_text(lk))
+                ),
+                None,
+            ),
+        )
+        if name_anchor:
+            label = _clean_node_text(name_anchor)
+            if is_event_name(label):
+                extracted["Name"] = label
 
-    # 2. Check for explicit class tags for company/host or location
-    company_tag = node.find(class_=lambda c: c and any(k in str(c).lower() for k in ("company", "host", "organizer", "author")))
-    if company_tag and company_tag.get_text(strip=True):
-        extracted["Host"] = company_tag.get_text(strip=True)
+    # 2. Check for explicit class tokens for company/host, location, time, and registration status
+    company_tag = node.find(class_=lambda c: _has_class_keyword(c, ("company", "host", "organizer", "author")))
+    if company_tag:
+        host_txt = _clean_node_text(company_tag)
+        if host_txt:
+            extracted["Host"] = host_txt
 
-    location_tag = node.find(class_=lambda c: c and any(k in str(c).lower() for k in ("location", "venue", "city", "place")))
-    if location_tag and location_tag.get_text(strip=True):
-        extracted["Location"] = location_tag.get_text(strip=True)
+    location_tag = node.find(class_=lambda c: _has_class_keyword(c, ("location", "venue", "city", "place", "address")))
+    if location_tag:
+        loc_txt = _clean_node_text(location_tag)
+        if loc_txt:
+            extracted["Location"] = loc_txt
 
-    time_tag = node.find(class_=lambda c: c and "time" in str(c).lower())
-    if time_tag and time_tag.get_text(strip=True):
-        found_time = detect_time(time_tag.get_text(strip=True))
-        if found_time:
-            extracted["Time"] = found_time
+    time_tag = node.find(class_=lambda c: _has_class_keyword(c, ("time", "start", "schedule")))
+    if time_tag:
+        time_txt = _clean_node_text(time_tag)
+        if time_txt:
+            found_time = detect_time(time_txt)
+            if found_time:
+                extracted["Time"] = found_time
+
+    status_tag = node.find(class_=lambda c: _has_class_keyword(c, ("status", "badge", "price", "ticket", "availability", "rsvp", "capacity", "waitlist")))
+    if status_tag:
+        status_txt = _clean_node_text(status_tag)
+        if status_txt:
+            reg_status = detect_registration_status(status_txt)
+            if reg_status:
+                extracted["Registration_status"] = reg_status
 
     # 3. Extract text lines and examine individual values
-    lines: List[str] = [s.strip() for s in node.stripped_strings if s.strip() and s.strip() != "\u200b"]
+    lines: List[str] = [" ".join(s.split()) for s in node.stripped_strings if s.strip() and s.strip() != "\u200b"]
 
-    # Check explicit registration status / ticket price across the full card text first
-    # so explicit statuses (Waitlist, Sold Out, Near Capacity, etc.) take priority over price.
-    full_card_text = " | ".join(lines)
-    reg_status = detect_registration_status(full_card_text)
-    if reg_status:
-        extracted["Registration_status"] = reg_status
+    # Check explicit registration status / ticket price only on non-title, non-host lines
+    if "Registration_status" not in extracted:
+        status_lines = [
+            ln for ln in lines
+            if ln != extracted.get("Name") and ln != extracted.get("Host") and len(ln) <= 100
+        ]
+        if status_lines:
+            reg_status = detect_registration_status(" | ".join(status_lines))
+            if reg_status:
+                extracted["Registration_status"] = reg_status
 
+    location_candidates: List[str] = []
     for line in lines:
-        if line == extracted.get("Name"):
+        if line == extracted.get("Name") or _ACTION_NOISE_RE.match(line):
             continue
         if "Location" not in extracted:
             venue = re.fullmatch(r"(?:Location|Venue|Address):\s*(.+)", line, re.I)
@@ -368,6 +435,24 @@ def extract_fields_from_dom_node(
             if com:
                 extracted["Comments"] = com
                 continue
+
+        if (
+            line != extracted.get("Host")
+            and not detect_registration_status(line)
+            and not detect_price(line)
+            and not detect_points(line)
+            and not detect_comments(line)
+            and not re.fullmatch(r"[\d.,+\-\s]+", line)
+            and detect_location(line)
+        ):
+            location_candidates.append(line)
+
+    if "Location" not in extracted and location_candidates:
+        explicit_loc = next(
+            (c for c in location_candidates if c.lower() in ("online", "virtual", "remote") or "," in c),
+            location_candidates[-1],
+        )
+        extracted["Location"] = explicit_loc
 
     # If Date still missing, inherit from parent section date heading
     if "Date" not in extracted and inherited_date:

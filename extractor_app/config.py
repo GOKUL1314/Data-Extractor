@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-APP_DIR = BASE_DIR / "app"
+APP_DIR = Path(__file__).resolve().parent
+BASE_DIR = APP_DIR.parent
 STATIC_DIR = BASE_DIR / "static"
 MIGRATIONS_DIR = BASE_DIR / "migrations"
 FONTS_DIR = APP_DIR / "assets" / "fonts"

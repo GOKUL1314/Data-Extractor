@@ -41,17 +41,29 @@ def next_listing_page(html: str, url: str) -> str | None:
     """Find an explicit next-page link on the current listing's origin."""
     soup = make_soup(html)
     origin = urlsplit(url)
-    for link in soup.select('link[rel~="next"][href], a[rel~="next"][href], a[aria-label][href], nav a[href]'):
-        label = (link.get("aria-label") or link.get_text(" ", strip=True)).strip().lower()
-        in_pagination = link.find_parent("nav", attrs={"aria-label": re.compile("pagination", re.I)})
+    for link in soup.select(
+        'link[rel~="next"][href], a[rel~="next"][href], a[aria-label][href], '
+        'nav a[href], [class*="pagination" i] a[href]'
+    ):
+        raw_href = (link.get("href") or "").strip()
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        rels = {str(r).lower() for r in (link.get("rel") or [])}
+        label = " ".join((link.get("aria-label") or link.get_text(" ", strip=True)).split()).lower()
+        has_aria_label = bool((link.get("aria-label") or "").strip())
+        in_pagination = bool(
+            link.find_parent("nav")
+            or link.find_parent(class_=re.compile(r"pagination", re.I))
+            or link.find_parent(attrs={"aria-label": re.compile(r"pagination", re.I)})
+        )
         if (
-            "next" not in link.get("rel", [])
+            "next" not in rels
             and label not in ("next page", "go to next page")
-            and not (in_pagination and label == "next")
+            and not ((in_pagination or has_aria_label) and label in ("next", "next ›", "next >", "next »"))
         ):
             continue
         try:
-            candidate = urldefrag(urljoin(url, link["href"])).url
+            candidate = urldefrag(urljoin(url, raw_href)).url
             parsed = urlsplit(candidate)
         except ValueError:
             continue
@@ -65,11 +77,25 @@ def listing_needs_rendering(url: str, html: str) -> bool:
     if _needs_playwright(url, html):
         return True
     soup = make_soup(html)
-    if soup.select_one('[data-has-more="true"], [data-next-cursor]:not([data-next-cursor=""])'):
+    if soup.select_one(
+        '[data-has-more="true"], [data-next-cursor]:not([data-next-cursor=""]), '
+        '[data-infinite-scroll], [data-load-more], [data-next-page]'
+    ):
         return True
-    for control in soup.select('button, [role="button"]'):
-        label = control.get_text(" ", strip=True) or control.get("aria-label", "")
-        if re.fullmatch(_MORE_CONTENT_LABEL, " ".join(label.split()), re.IGNORECASE):
+    next_script = soup.find("script", id="__NEXT_DATA__")
+    if next_script and next_script.string:
+        try:
+            next_json = json.loads(next_script.string)
+            has_more, has_cursor = _extract_pagination_info(next_json)
+            if has_more or has_cursor:
+                return True
+        except Exception:
+            pass
+    for control in soup.select('button, [role="button"], a[href="#"], a[data-next-page]'):
+        label = " ".join((control.get_text(" ", strip=True) or control.get("aria-label", "")).split())
+        if re.fullmatch(_MORE_CONTENT_LABEL, label, re.IGNORECASE):
+            return True
+        if re.fullmatch(r"(?:load|show|view|see)\s+more(?:\s+events?)?", label, re.IGNORECASE):
             return True
     return False
 
@@ -95,6 +121,9 @@ def _needs_playwright(url: str, html: str) -> bool:
     )
     if any(m in lower for m in spa_markers):
         soup = make_soup(html)
+        # Strip hidden nodes and inline scripts/styles so hydration JSON does not mask an empty SPA shell.
+        for noise in soup.select("[hidden], script, style, noscript, template, svg"):
+            noise.decompose()
         if len(soup.get_text().strip()) < 1200:
             return True
 
@@ -120,6 +149,15 @@ def _fetch_httpx(url: str) -> Tuple[bool, str]:
                     current_url = validate_url(urljoin(current_url, location))
                     continue
                 resp.raise_for_status()
+                content_type = (resp.headers.get("content-type") or "").lower()
+                if (
+                    content_type
+                    and "html" not in content_type
+                    and "xml" not in content_type
+                    and "json" not in content_type
+                    and "text/" not in content_type
+                ):
+                    return False, f"Unsupported content type: {content_type.split(';')[0]}"
                 html = resp.text
                 if current_url != url:
                     html = _inject_captured_api_data(html, [], fetch_metadata={"final_url": current_url})
@@ -134,16 +172,20 @@ def _fetch_httpx(url: str) -> Tuple[bool, str]:
 
 def _is_relevant_api_payload(data: Any) -> bool:
     """Returns True if a parsed JSON response contains list/paginated event or item records."""
+    keys = (
+        "entries", "events", "items", "results", "upcoming_events", "past_events", "pastEvents",
+        "featured_items", "calendars", "featured_calendars",
+    )
     if isinstance(data, list):
         return len(data) > 0 and isinstance(data[0], dict)
     if isinstance(data, dict):
-        for key in ("entries", "events", "items", "results", "upcoming_events", "featured_items", "calendars", "featured_calendars"):
+        for key in keys:
             val = data.get(key)
             if isinstance(val, list) and len(val) > 0:
                 return True
         nested = data.get("data")
         if isinstance(nested, dict):
-            for key in ("entries", "events", "items", "results", "upcoming_events", "featured_items", "calendars", "featured_calendars"):
+            for key in keys:
                 val = nested.get(key)
                 if isinstance(val, list) and len(val) > 0:
                     return True
@@ -153,16 +195,24 @@ def _is_relevant_api_payload(data: Any) -> bool:
 
 
 def _extract_pagination_info(data: Any) -> Tuple[bool | None, bool]:
-    """Extracts `(has_more, has_next_cursor)` pagination signals from an API JSON payload."""
+    """Extracts `(has_more, has_next_cursor)` pagination signals from an API or __NEXT_DATA__ JSON payload."""
     if not isinstance(data, dict):
         return None, False
-    containers = [data]
-    nested = data.get("data")
-    if isinstance(nested, dict):
-        containers.append(nested)
+    containers: List[dict[str, Any]] = []
+    queue: List[Tuple[dict[str, Any], int]] = [(data, 0)]
+    while queue:
+        node, depth = queue.pop(0)
+        containers.append(node)
+        if depth >= 5:
+            continue
+        for key in ("data", "props", "pageProps", "initialData", "pagination", "pageInfo", "paging", "meta"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                queue.append((child, depth + 1))
+
     for container in containers:
-        has_cursor = bool(container.get("next_cursor") or container.get("nextCursor"))
-        has_more = container.get("has_more", container.get("hasMore"))
+        has_cursor = bool(container.get("next_cursor") or container.get("nextCursor") or container.get("endCursor"))
+        has_more = container.get("has_more", container.get("hasMore", container.get("hasNextPage")))
         if isinstance(has_more, bool):
             return has_more, has_cursor or bool(container.get("cursor"))
         if has_cursor:
@@ -219,8 +269,11 @@ def _capture_api_page(response: Any, data: Any) -> _ApiPage:
         query = str((body or {}).get("query") or "").lstrip()
         # Only replay POSTs whose GraphQL document declares a read-only query.
         replayable = bool(re.match(r"^query\b", query) and not re.search(r"\b(?:mutation|subscription)\b", query))
-    headers = {key: value for key, value in browser_request.all_headers().items()
-               if key.lower() not in ("host", "cookie", "content-length", "connection", "accept-encoding")} if replayable else {}
+    headers = {
+        key: value for key, value in browser_request.all_headers().items()
+        if not key.startswith(":")
+        and key.lower() not in ("host", "cookie", "content-length", "connection", "accept-encoding")
+    } if replayable else {}
     return _ApiPage(ApiRequest(browser_request.url, method, headers, body), data, response.headers, replayable)
 
 
@@ -255,7 +308,21 @@ def _paginate_captured_api(
         anchored = [scope for scope in competing if scores[scope][0] >= 3 and scores[scope][0] * 2 >= scores[scope][1]]
         if not anchored and len(competing) > 1:
             strongest = max(scores[scope][0] for scope in competing)
-            anchored = [scope for scope in competing if strongest and scores[scope][0] == strongest]
+            if strongest:
+                anchored = [scope for scope in competing if scores[scope][0] == strongest]
+            else:
+                # When DOM card anchors couldn't match custom markup, prefer primary paged collections over secondary widgets.
+                primary = [
+                    scope for scope in paged
+                    if not re.search(r"(?:recommend|suggest|similar|related|sidebar)", scope[0], re.IGNORECASE)
+                ] or paged
+                row_counts = {
+                    scope: sum(len(collection_rows(page.data) or []) for page in candidates[scope])
+                    for scope in primary
+                }
+                best_rows = max(row_counts.values(), default=0)
+                if best_rows > 0:
+                    anchored = [scope for scope, cnt in row_counts.items() if cnt == best_rows]
             if len(anchored) != 1:
                 report["stop_reasons"].append("ambiguous_api_collection")
                 continue
@@ -449,7 +516,7 @@ def _render_with_browser(
                 content_type = response.headers.get("content-type", "").lower()
                 if "json" not in content_type and response.request.resource_type not in ("xhr", "fetch"):
                     return
-                if response.status >= 400:
+                if response.status >= 300:
                     return
                 body_text = response.text()
                 if not body_text or len(body_text) < 20:
@@ -484,10 +551,16 @@ def _render_with_browser(
         page.on("response", handle_response)
 
         timeout_ms = LISTING_TIMEOUT_SECONDS * 1000
+        navigation = None
         try:
-            page.goto(safe_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        except Exception:
-            page.goto(safe_url, wait_until="commit", timeout=timeout_ms)
+            navigation = page.goto(safe_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        except Exception as exc:
+            if "timeout" in type(exc).__name__.lower() or "timeout" in str(exc).lower():
+                navigation = page.goto(safe_url, wait_until="commit", timeout=timeout_ms)
+            else:
+                raise
+        validate_url(page.url or safe_url)
+        nav_status = navigation.status if navigation else None
 
         # Wait briefly for initial hydration / cards rather than fixed long sleep
         try:
@@ -501,8 +574,9 @@ def _render_with_browser(
         page.evaluate("""() => {
             window.__preservedSectionsByDate = new Map();
             window.__seenCardKeys = new Set();
+            window.__preservedGenericCards = new Map();
             window.__snapshotTimeline = () => {
-                const docEl = document.body || document.documentElement;
+                const docEl = document.scrollingElement || document.documentElement;
                 const scrollHeight = docEl ? docEl.scrollHeight : 0;
                 const sections = document.querySelectorAll('.timeline-section');
                 let newCount = 0;
@@ -540,11 +614,24 @@ def _render_with_browser(
                         }
                     });
                 });
+                if (sections.length === 0) {
+                    const genericCards = document.querySelectorAll('[itemtype$="Event"], [class*="event-card"], [data-event-id]');
+                    genericCards.forEach(card => {
+                        const linkEl = card.tagName === 'A' ? card : card.querySelector('a[href]');
+                        const href = linkEl ? (linkEl.getAttribute('href') || '') : '';
+                        const cardKey = card.getAttribute('data-event-id') || href || (card.innerText || '').slice(0, 80);
+                        if (cardKey && !window.__preservedGenericCards.has(cardKey)) {
+                            window.__preservedGenericCards.set(cardKey, card.cloneNode(true));
+                            newCount++;
+                        }
+                    });
+                }
                 return {
                     newCount,
-                    totalCards: window.__seenCardKeys.size,
+                    totalCards: Math.max(window.__seenCardKeys.size, window.__preservedGenericCards.size),
                     totalLinks: document.querySelectorAll('a[href]').length,
                     scrollHeight,
+                    scrollY: window.scrollY,
                     atBottom: scrollHeight <= 0 || (window.innerHeight + window.scrollY) >= (scrollHeight - 150)
                 };
             };
@@ -569,11 +656,8 @@ def _render_with_browser(
                         pass
 
                 page.evaluate("""() => {
-                    const docEl = document.body || document.documentElement;
-                    if (!docEl) return;
-                    const nextY = window.scrollY + 1600;
-                    const maxY = docEl.scrollHeight;
-                    window.scrollTo(0, Math.min(nextY, maxY));
+                    // Keep loading sentinels in view between consecutive scrolls.
+                    window.scrollBy(0, Math.max(1, Math.floor(window.innerHeight * 0.8)));
                 }""")
                 wait_ms = 1100 if (clicked_more or pagination_state["has_more"]) else 550
                 page.wait_for_timeout(wait_ms)
@@ -584,15 +668,16 @@ def _render_with_browser(
                 state = page.evaluate("window.__snapshotTimeline()")
                 cur_api_count = api_counter["count"]
 
-                content_progressed = (
+                progressed = (
                     state["newCount"] > 0
                     or state["totalCards"] > prev_state["totalCards"]
                     or state["totalLinks"] > prev_state["totalLinks"]
                     or state["scrollHeight"] > prev_state["scrollHeight"]
+                    or state["scrollY"] > prev_state["scrollY"]
                     or cur_api_count > prev_api_count
                 )
 
-                if content_progressed:
+                if progressed:
                     stale_rounds = 0
                     click_only_rounds = 0
                 elif clicked_more and click_only_rounds < 2:
@@ -668,11 +753,21 @@ def _render_with_browser(
                 container.id = 'preserved-timeline-sections';
                 window.__preservedSectionsByDate.forEach(sec => container.appendChild(sec));
                 docEl.insertBefore(container, docEl.firstChild);
+            } else if (docEl && window.__preservedGenericCards && window.__preservedGenericCards.size > 0) {
+                const liveCount = document.querySelectorAll('[itemtype$="Event"], [class*="event-card"], [data-event-id]').length;
+                if (window.__preservedGenericCards.size > liveCount) {
+                    const container = document.createElement('div');
+                    container.id = 'preserved-generic-cards';
+                    window.__preservedGenericCards.forEach(card => container.appendChild(card));
+                    docEl.insertBefore(container, docEl.firstChild);
+                }
             }
         }""")
 
         final_url = page.url or safe_url
         validate_url(final_url)
+        if nav_status and nav_status >= 400 and not captured_api_payloads:
+            return False, f"HTTP {nav_status}"
         html = page.content()
         api_pagination = None
         if paginate_api:
@@ -763,7 +858,11 @@ def fetch_page(url: str, include_past_tabs: bool = False) -> Tuple[bool, str]:
     return _fetch_playwright(safe_url, include_past_tabs=include_past_tabs)
 
 
-def fetch_pages_batch(urls: List[str], include_past_tabs: bool = False) -> Dict[str, Tuple[bool, str]]:
+def fetch_pages_batch(
+    urls: List[str],
+    include_past_tabs: bool = False,
+    paginate_api: bool = False,
+) -> Dict[str, Tuple[bool, str]]:
     """
     Fetches multiple listing URLs quickly:
     - Validates all URLs against SSRF rules first.
@@ -774,11 +873,11 @@ def fetch_pages_batch(urls: List[str], include_past_tabs: bool = False) -> Dict[
     http_results = fetch_http_pages([url for url in urls if url not in playwright_queue])
     results: Dict[str, Tuple[bool, str]] = {}
     for url, (ok, content) in http_results.items():
-        if (ok and not _needs_playwright(url, content)) or (not ok and content.startswith("Blocked URL:")):
+        if (ok and not listing_needs_rendering(url, content)) or (not ok and content.startswith("Blocked URL:")):
             results[url] = (ok, content)
         else:
             playwright_queue.append(url)
-    results.update(render_pages(playwright_queue, include_past_tabs=include_past_tabs))
+    results.update(render_pages(playwright_queue, include_past_tabs=include_past_tabs, paginate_api=paginate_api))
     return results
 
 

@@ -56,13 +56,22 @@ def parse_date_label(raw_label: str, reference_date: Optional[datetime.date] = N
 
     base = reference_date or datetime.date.today()
 
-    # 0. Check if already formatted as DD-MM-YYYY
+    # 0. Check if already formatted as DD-MM-YYYY (or numeric MM-DD-YYYY / DD/MM/YYYY / YYYY/MM/DD)
     match_already = re.match(r"^(\d{2})-(\d{2})-(\d{4})$", cleaned)
     if match_already:
-        return cleaned
+        p1, p2, yr = int(match_already.group(1)), int(match_already.group(2)), int(match_already.group(3))
+        if 1 <= p1 <= 12 and p2 > 12:
+            try:
+                return datetime.date(yr, p1, p2).strftime("%d-%m-%Y")
+            except ValueError:
+                pass
+        try:
+            return datetime.date(yr, p2, p1).strftime("%d-%m-%Y")
+        except ValueError:
+            pass
 
-    # 0.1 Check for ISO date format (YYYY-MM-DD or YYYY-MM-DDTHH:MM...)
-    match_iso = re.search(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)", cleaned)
+    # 0.1 Check for ISO date format (YYYY-MM-DD, YYYY/MM/DD, or YYYY-MM-DDTHH:MM...)
+    match_iso = re.search(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)", cleaned)
     if match_iso:
         y, m, d = int(match_iso.group(1)), int(match_iso.group(2)), int(match_iso.group(3))
         try:
@@ -71,19 +80,42 @@ def parse_date_label(raw_label: str, reference_date: Optional[datetime.date] = N
         except ValueError:
             pass
 
-    # 1. Handle "Today", "Tomorrow", "Yesterday"
-    if lower == "today" or lower.startswith("today"):
+    # 0.2 Check for slash or dash numeric dates (DD/MM/YYYY, MM/DD/YYYY, D-M-YYYY)
+    match_numeric = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$", cleaned)
+    if match_numeric:
+        p1, p2, yr = int(match_numeric.group(1)), int(match_numeric.group(2)), int(match_numeric.group(3))
+        if yr < 100:
+            yr += 2000
+        if 1 <= p1 <= 12 and p2 > 12:
+            try:
+                return datetime.date(yr, p1, p2).strftime("%d-%m-%Y")
+            except ValueError:
+                pass
+        try:
+            return datetime.date(yr, p2, p1).strftime("%d-%m-%Y")
+        except ValueError:
+            try:
+                return datetime.date(yr, p1, p2).strftime("%d-%m-%Y")
+            except ValueError:
+                pass
+
+    # 1. Handle "Today", "Tomorrow", "Yesterday" (strict word boundary)
+    if re.match(r"^today\b", lower):
         return base.strftime("%d-%m-%Y")
-    if lower == "tomorrow" or lower.startswith("tomorrow"):
+    if re.match(r"^tomorrow\b", lower):
         return (base + datetime.timedelta(days=1)).strftime("%d-%m-%Y")
-    if lower == "yesterday" or lower.startswith("yesterday"):
+    if re.match(r"^yesterday\b", lower):
         return (base - datetime.timedelta(days=1)).strftime("%d-%m-%Y")
 
-    # 2. Check for month name and day number (e.g. "Dec 3", "3 Dec", "December 24", "Nov 26")
-    # Matches "Dec 3" or "Dec 03"
-    match_month_first = re.search(r"\b([a-zA-Z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?", cleaned)
-    # Matches "3 Dec" or "26 Nov"
-    match_day_first = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-zA-Z]{3,9})\b(?:,?\s+(\d{4})\b)?", cleaned)
+    # 2. Check for month name and day number (including ranges like "Dec 12 - 14, 2026" or "12-14 Dec 2026")
+    match_month_first = re.search(
+        r"\b([a-zA-Z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-–—]\s*(?:[a-zA-Z]{3,9}\.?\s+)?\d{1,2}(?:st|nd|rd|th)?)?\b(?:,?\s+(\d{4})\b)?",
+        cleaned,
+    )
+    match_day_first = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-–—]\s*\d{1,2}(?:st|nd|rd|th)?)?\s+([a-zA-Z]{3,9})\.?\b(?:,?\s+(\d{4})\b)?",
+        cleaned,
+    )
 
     month_name, day_str, explicit_year = None, None, None
     if match_month_first and match_month_first.group(1).lower() in MONTH_MAP:
@@ -98,12 +130,15 @@ def parse_date_label(raw_label: str, reference_date: Optional[datetime.date] = N
     if month_name and day_str:
         month = MONTH_MAP[month_name]
         day = int(day_str)
-        # Determine year: if target month is before current month, assume next year
         year = int(explicit_year) if explicit_year else base.year
-        if not explicit_year and (month < base.month or (month == base.month and day < base.day)):
-            # If the event is in January/February and we are in November/December, rollover to next year
-            if base.month >= 10 and month <= 3:
-                year += 1
+        if not explicit_year:
+            try:
+                candidate = datetime.date(year, month, day)
+                if (base - candidate).days > 180:
+                    year += 1
+            except ValueError:
+                if month == 2 and day == 29:
+                    year += 1
         try:
             target = datetime.date(year, month, day)
             return target.strftime("%d-%m-%Y")
@@ -164,14 +199,17 @@ def format_time_24h(raw_time: str) -> str:
     if not raw_time:
         return raw_time
 
-    cleaned = raw_time.strip()
+    cleaned = re.sub(r"^(?:time|starts?\s+at)\s*:\s*", "", raw_time.strip(), flags=re.IGNORECASE).strip()
     lower = cleaned.lower()
 
     if lower in ("not found", "none", "null", "tbd", "n/a"):
         return cleaned
 
-    # 1. Match 12-hour time: HH:MM AM/PM or H:MM AM/PM
-    match_12h = re.match(r"^(\d{1,2}):(\d{2})\s*(am|pm|a\.m\.|p\.m\.)$", cleaned, re.IGNORECASE)
+    # Match leading clock time even when followed by a range ("5:30 PM - 8:00 PM") or timezone ("5:30 PM PST").
+    boundary = r"(?:\s*[-–—].*|\s+\bto\b.*|\s+(?:[A-Za-z]{2,5}(?:[+-]\d{1,2}(?::?\d{2})?)?|[+-]\d{2}:?\d{2}).*|$)"
+
+    # 1. Match 12-hour time: HH:MM(:SS) AM/PM or H:MM AM/PM
+    match_12h = re.match(rf"^(\d{{1,2}}):(\d{{2}})(?::\d{{2}})?\s*(am|pm|a\.m\.|p\.m\.){boundary}$", cleaned, re.IGNORECASE)
     if match_12h:
         hours = int(match_12h.group(1))
         minutes = int(match_12h.group(2))
@@ -183,8 +221,8 @@ def format_time_24h(raw_time: str) -> str:
                 hours = 0
             return f"{hours:02d}:{minutes:02d}"
 
-    # 2. Match 12-hour time without minutes: e.g. "5 PM", "12 AM"
-    match_12h_no_min = re.match(r"^(\d{1,2})\s*(am|pm|a\.m\.|p\.m\.)$", cleaned, re.IGNORECASE)
+    # 2. Match 12-hour time without minutes: e.g. "5 PM", "12 AM", "5 PM - 7 PM"
+    match_12h_no_min = re.match(rf"^(\d{{1,2}})\s*(am|pm|a\.m\.|p\.m\.){boundary}$", cleaned, re.IGNORECASE)
     if match_12h_no_min:
         hours = int(match_12h_no_min.group(1))
         meridian = match_12h_no_min.group(2).lower().replace(".", "")
@@ -195,15 +233,15 @@ def format_time_24h(raw_time: str) -> str:
                 hours = 0
             return f"{hours:02d}:00"
 
-    # 3. Match 24-hour time: e.g. "17:00", "09:30", "9:30"
-    match_24h = re.match(r"^(\d{1,2}):(\d{2})$", cleaned)
+    # 3. Match 24-hour time: e.g. "17:00", "17:00:00", "09:30 PST", "09:30 - 11:00"
+    match_24h = re.match(rf"^(\d{{1,2}}):(\d{{2}})(?::\d{{2}})?{boundary}$", cleaned, re.IGNORECASE)
     if match_24h:
         hours = int(match_24h.group(1))
         minutes = int(match_24h.group(2))
         if 0 <= hours <= 23 and 0 <= minutes <= 59:
             return f"{hours:02d}:{minutes:02d}"
 
-    return cleaned
+    return raw_time.strip()
 
 
 def clean_host_name(raw_host: str) -> str:

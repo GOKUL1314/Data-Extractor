@@ -17,6 +17,7 @@ from app.utils.logger import logger
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _app.state.migration_error = None
     try:
         applied = apply_migrations()
         logger.info(
@@ -24,6 +25,7 @@ async def lifespan(_app: FastAPI):
             applied or "up-to-date",
         )
     except Exception as exc:
+        _app.state.migration_error = str(exc)
         logger.error("PostgreSQL startup check failed: %s", exc)
     try:
         yield

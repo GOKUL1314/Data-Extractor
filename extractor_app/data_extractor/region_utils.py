@@ -123,6 +123,39 @@ _NON_REGION_WORDS = {
     "upcoming",
     "popular",
     "featured",
+    "community",
+    "startup",
+    "startups",
+    "free",
+    "local",
+    "town",
+    "city",
+    "live",
+    "weekly",
+    "monthly",
+    "annual",
+    "best",
+    "top",
+    "new",
+    "more",
+    "other",
+    "special",
+    "private",
+    "public",
+    "world",
+    "person",
+    "luma",
+    "eventbrite",
+    "meetup",
+    "english",
+    "detail",
+    "details",
+    "table",
+    "csv",
+    "json",
+    "excel",
+    "postgresql",
+    "database",
     "list",
     "home",
     "find",
@@ -147,9 +180,14 @@ _TITLE_REGION_PATTERNS = (
 )
 
 _INSTRUCTION_REGION_RE = re.compile(
-    r"\b(?:in|near|around|from)\s+([A-Za-z][A-Za-z\s.,\-']+?)(?=\s+(?:with|and|from|for|on|at|events?|listings?|items?)\b|[.,;\n]|$)",
+    r"\b(?:in|near|around)\s+([A-Za-z][A-Za-z\s.,\-']+?)(?=\s+(?:with|and|from|for|on|at|events?|listings?|items?)\b|[.,;\n]|$)",
     re.IGNORECASE,
 )
+
+
+def _has_only_non_region_words(text: str) -> bool:
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9]+", text)]
+    return not tokens or all(tok in _NON_REGION_WORDS for tok in tokens)
 
 
 def normalize_region_name(raw_region: Optional[str]) -> Optional[str]:
@@ -176,9 +214,12 @@ def normalize_region_name(raw_region: Optional[str]) -> Optional[str]:
         spaced = re.sub(r"[-_+]+", " ", cleaned).strip()
         if spaced.lower() in _REGION_ALIASES:
             return _REGION_ALIASES[spaced.lower()]
-        if spaced.lower() in _NON_REGION_WORDS:
+        if spaced.lower() in _NON_REGION_WORDS or _has_only_non_region_words(spaced):
             return None
         return " ".join(w.capitalize() for w in spaced.split())
+
+    if _has_only_non_region_words(cleaned):
+        return None
 
     return " ".join(w if w.isupper() and len(w) <= 3 else w.capitalize() for w in cleaned.split())
 
@@ -254,7 +295,14 @@ def infer_region_from_html(html: Optional[str]) -> Optional[str]:
             m = pattern.search(text)
             if not m:
                 continue
-            raw_place = m.group(1).strip()
+            words = m.group(1).strip().split()
+            while words and words[0].lower() in _NON_REGION_WORDS:
+                words.pop(0)
+            while words and words[-1].lower() in _NON_REGION_WORDS:
+                words.pop()
+            if not words or len(words) > 4:
+                continue
+            raw_place = " ".join(words)
             norm = normalize_region_name(raw_place)
             if norm:
                 return norm
@@ -274,18 +322,24 @@ def infer_region_from_instruction(instruction: Optional[str]) -> Optional[str]:
 
 
 def infer_region_from_location(location: Optional[str]) -> Optional[str]:
-    """Last-resort region fallback from an event's `location` string (ignoring online/venue-only noise)."""
+    """Extracts a clean city/region from an event's `location` string (ignoring street/online noise)."""
     if not location:
         return None
     text = str(location).strip()
     if not text or text.lower() in _NON_REGION_WORDS:
         return None
-    # Check exact alias or first comma-separated city part (e.g. "San Francisco, CA")
-    first_part = text.split(",")[0].strip()
-    if first_part.lower() in _REGION_ALIASES:
-        return _REGION_ALIASES[first_part.lower()]
-    if "," in text:
-        return normalize_region_name(first_part)
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    for part in parts:
+        alias_key = part.lower()
+        if alias_key in _REGION_ALIASES:
+            return _REGION_ALIASES[alias_key]
+    if len(parts) > 1:
+        for part in parts:
+            if re.search(r"\d", part) or re.fullmatch(r"[A-Z]{2}", part):
+                continue
+            norm = normalize_region_name(part)
+            if norm:
+                return norm
     return None
 
 
